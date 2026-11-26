@@ -3,6 +3,7 @@ import { InventoryMovement } from '../inventoryMovementTypes';
 import { InventoryCostLayer } from '../types/fifoCostTypes';
 import { db } from '../firebase';
 import { doc, collection, getDocs, query, orderBy, startAfter, limit, writeBatch } from 'firebase/firestore';
+import { isGeneralWarehouseLayer } from './fifoCostService';
 
 export const serviceName = "historicalLayerReconstructionService";
 
@@ -155,8 +156,8 @@ export function diagnoseHistoricalLayers(
   items.forEach(item => {
     const physicalStock = Math.max(0, item.stock || 0);
 
-    // 1. Capas activas ya registradas en Firestore para este ítem
-    const currentActiveLayers = existingLayers.filter(l => l.inventoryItemId === item.id && l.status === 'active');
+    // 1. Capas activas ya registradas en Firestore para este ítem (solo Inventario General)
+    const currentActiveLayers = existingLayers.filter(l => l.inventoryItemId === item.id && l.status === 'active' && isGeneralWarehouseLayer(l));
     const currentCoveredQty = currentActiveLayers.reduce((sum, l) => sum + (l.quantityRemaining || 0), 0);
     const currentUncoveredQty = Math.max(0, physicalStock - currentCoveredQty);
 
@@ -228,6 +229,10 @@ export function diagnoseHistoricalLayers(
     let totalHistoricalOutputQty = 0;
 
     itemMovements.forEach(m => {
+      // Omitir entradas directas a Bodega Vehicular ya que no incrementan el Inventario General
+      if (m.destinationType === 'BODEGA_VEHICULAR' || Boolean(m.vehiculoId)) {
+        return;
+      }
       const mDate = m.date || (m.createdAt ? m.createdAt.split('T')[0] : '2026-01-01');
       const mCreatedAt = m.createdAt || mDate || '2026-01-01T00:00:00.000Z';
       const isEntry = m.type === 'Entrada';

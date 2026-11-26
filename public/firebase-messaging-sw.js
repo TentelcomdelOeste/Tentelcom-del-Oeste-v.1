@@ -5,15 +5,7 @@ importScripts('https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js'
 importScripts('https://www.gstatic.com/firebasejs/10.8.0/firebase-messaging-compat.js');
 
 // >>> CICLO DE VIDA DEL SERVICE WORKER (Forzar actualización) <<<
-self.addEventListener('install', (event) => {
-  console.log('[SW] Instalando nueva versión...');
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  console.log('[SW] Activando nueva versión...');
-  event.waitUntil(self.clients.claim());
-});
+// Consolidado abajo junto a limpieza de cachés antiguos.
 
 // 1. CONFIGURACIÓN FIREBASE
 firebase.initializeApp({
@@ -159,16 +151,15 @@ self.addEventListener('sync', (event) => {
   }
 });
 
-// ── App Shell mínimo integrado ──
-const CACHE_NAME = 'telecom-cache-v6';
+// ── App Shell mínimo integrado (sin fijar index.html antiguo en caché) ──
+const CACHE_NAME = 'telecom-cache-v7';
 
 self.addEventListener('install', (event) => {
+  console.log('[SW] Instalando nueva versión...');
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then(cache => {
       return cache.addAll([
-        '/',
-        '/index.html',
         '/offline.html',
         '/manifest.json',
         '/favicon.ico',
@@ -180,6 +171,7 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  console.log('[SW] Activando nueva versión...');
   event.waitUntil(
     Promise.all([
       self.clients.claim(),

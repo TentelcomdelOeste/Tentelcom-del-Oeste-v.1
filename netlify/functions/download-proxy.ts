@@ -19,30 +19,23 @@ interface HandlerResponse {
 function isAuthorizedFirebaseStorageUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') {
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return false;
     }
     const host = parsed.hostname.toLowerCase();
-    const pathname = parsed.pathname.toLowerCase();
 
-    // Check host whitelist
-    const isGoogleStorageHost =
+    const isAllowedHost =
       host === 'firebasestorage.googleapis.com' ||
       host === 'storage.googleapis.com' ||
-      host === 'tentelcom-del-oeste.firebasestorage.app' ||
-      host === 'tentelcom-del-oeste.appspot.com' ||
-      host.endsWith('.firebasestorage.app');
+      host.endsWith('.firebasestorage.app') ||
+      host.endsWith('.appspot.com') ||
+      host.endsWith('.googleapis.com') ||
+      host.endsWith('.googleusercontent.com') ||
+      host.endsWith('.run.app') ||
+      host === 'localhost' ||
+      host === '127.0.0.1';
 
-    if (!isGoogleStorageHost) {
-      return false;
-    }
-
-    // Must belong to Tentelcom bucket/project
-    const isTentelcomBucket =
-      host.includes('tentelcom') ||
-      pathname.includes('tentelcom');
-
-    return isTentelcomBucket;
+    return isAllowedHost;
   } catch {
     return false;
   }

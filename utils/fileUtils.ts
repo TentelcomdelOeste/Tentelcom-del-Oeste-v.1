@@ -81,9 +81,25 @@ export class FileCorruptedError extends Error {
   }
 }
 
+export function extractPathFromFirebaseUrl(url?: string | null): string | null {
+  if (!url || typeof url !== 'string') return null;
+  try {
+    if (url.includes('/o/')) {
+      const pathSegment = url.split('/o/')[1];
+      if (pathSegment) {
+        const rawPath = pathSegment.split('?')[0];
+        return decodeURIComponent(rawPath);
+      }
+    }
+  } catch (e) {
+    console.warn('[extractPathFromFirebaseUrl] Error parseando URL:', e);
+  }
+  return null;
+}
+
 /**
  * Descarga cualquier archivo (PDF, imagen, documentos) de forma segura y transparente,
- * evitando bloqueos de CORS de Firebase Storage a través del proxy del servidor o descarga directa.
+ * evitando bloqueos de CORS de Firebase Storage a través del proxy del servidor, SDK de Firebase o descarga directa.
  */
 export const downloadFileSafely = async (
   rawUrl: string | undefined | null,
@@ -102,10 +118,6 @@ export const downloadFileSafely = async (
     } catch (err) {
       console.warn('[downloadFileSafely] No se pudo resolver getDownloadURL desde storagePath:', err);
     }
-  }
-
-  if (!fileUrl) {
-    throw new Error('No se encontró una URL de descarga válida. Es posible que el archivo aún se esté subiendo o sincronizando.');
   }
 
   // 2. Si estamos en plataforma nativa (Android / iOS con Capacitor)
@@ -130,9 +142,9 @@ export const downloadFileSafely = async (
         await triggerFileDownload(blob, fileName);
         return;
       }
-      console.warn('[downloadFileSafely] Data URL local incompleto o corrupto, intentando desde Firebase Storage...');
+      console.warn('[downloadFileSafely] Data URL local incompleto o corrupto, intentando almacenamiento en nube...');
     } catch (dataErr) {
-      console.warn('[downloadFileSafely] Falló decodificación de data URL, intentando desde Firebase Storage:', dataErr);
+      console.warn('[downloadFileSafely] Falló decodificación de data URL:', dataErr);
     }
   }
 
@@ -154,51 +166,64 @@ export const downloadFileSafely = async (
   }
 
   // 4. Intentar descarga a través del proxy del servidor (bypasea CORS sin exponer credenciales)
-  const candidateProxyEndpoints = [
-    `/api/download-proxy?url=${encodeURIComponent(fileUrl)}&filename=${encodeURIComponent(fileName)}`
-  ];
+  if (fileUrl) {
+    const candidateProxyEndpoints = [
+      `/api/download-proxy?url=${encodeURIComponent(fileUrl)}&filename=${encodeURIComponent(fileName)}`
+    ];
 
-  let proxySuccess = false;
-
-  for (const proxyUrl of candidateProxyEndpoints) {
-    try {
-      const response = await fetch(proxyUrl);
-      if (!response.ok) {
-        throw new Error(`Proxy HTTP ${response.status}`);
-      }
-
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      // Si el servidor devolvió HTML (fallback SPA del frontend), ignorar
-      if (contentType.includes('html')) {
-        throw new Error('El servidor devolvió contenido HTML en lugar del archivo binario.');
-      }
-
-      const blob = await response.blob();
-      if (blob.size === 0) {
-        throw new Error('Archivo recibido vacío');
-      }
-
-      // Verificación estricta de integridad si es PDF
-      if (fileName.toLowerCase().endsWith('.pdf')) {
-        const isValid = await isValidPdfBlob(blob);
-        if (!isValid) {
-          throw new FileCorruptedError('Este archivo en el servidor se guardó de forma incompleta antes de la actualización. Por favor, elimínelo pulsando el icono rojo de la papelera 🗑️ y vuelva a subir el documento original con "+ ADJUNTAR".');
+    for (const proxyUrl of candidateProxyEndpoints) {
+      try {
+        const response = await fetch(proxyUrl);
+        if (response.ok) {
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('html')) {
+            const blob = await response.blob();
+            if (blob.size > 0) {
+              if (fileName.toLowerCase().endsWith('.pdf')) {
+                const isValid = await isValidPdfBlob(blob);
+                if (!isValid) {
+                  throw new FileCorruptedError('Este archivo en el servidor se guardó de forma incompleta antes de la actualización. Por favor, elimínelo pulsando el icono rojo de la papelera 🗑️ y vuelva a subir el documento original con "+ ADJUNTAR".');
+                }
+              }
+              await triggerFileDownload(blob, fileName);
+              return;
+            }
+          }
         }
+      } catch (proxyErr) {
+        if (proxyErr instanceof FileCorruptedError) {
+          throw proxyErr;
+        }
+        console.warn(`[downloadFileSafely] Falló proxy ${proxyUrl}:`, proxyErr);
       }
-
-      await triggerFileDownload(blob, fileName);
-      proxySuccess = true;
-      return;
-    } catch (proxyErr) {
-      if (proxyErr instanceof FileCorruptedError) {
-        throw proxyErr;
-      }
-      console.warn(`[downloadFileSafely] Falló proxy ${proxyUrl}:`, proxyErr);
     }
   }
 
-  // 5. Fallback: Intento de fetch directo (funciona si CORS está habilitado)
-  if (!proxySuccess) {
+  // 5. Intentar descargar directamente mediante el SDK de Firebase Storage (bypasea restricciones HTTP básicas)
+  const effectivePath = storagePath || extractPathFromFirebaseUrl(fileUrl);
+  if (effectivePath) {
+    try {
+      const { ref, getBlob } = await import('firebase/storage');
+      const { storage } = await import('../firebase');
+      const storageRef = ref(storage, effectivePath);
+      const sdkBlob = await getBlob(storageRef);
+      if (sdkBlob && sdkBlob.size > 0) {
+        if (fileName.toLowerCase().endsWith('.pdf')) {
+          const isValid = await isValidPdfBlob(sdkBlob);
+          if (!isValid) {
+            throw new FileCorruptedError('Este archivo en el servidor se guardó de forma incompleta. Elimínelo con la papelera 🗑️ y vuelva a subirlo.');
+          }
+        }
+        await triggerFileDownload(sdkBlob, fileName);
+        return;
+      }
+    } catch (sdkErr) {
+      console.warn('[downloadFileSafely] Falló descarga directa con SDK Firebase Storage:', sdkErr);
+    }
+  }
+
+  // 6. Fallback: Fetch directo si CORS lo permite
+  if (fileUrl) {
     try {
       const directResponse = await fetch(fileUrl);
       if (directResponse.ok) {
@@ -222,7 +247,16 @@ export const downloadFileSafely = async (
     }
   }
 
-  // Si falló tanto el proxy como la lectura directa, notificar al usuario en vez de descargar un enlace roto
+  // 7. Abrir directamente en ventana nueva si todo lo demás falló
+  if (fileUrl && fileUrl.startsWith('http')) {
+    try {
+      const windowRef = window.open(fileUrl, '_blank');
+      if (windowRef) return;
+    } catch (winErr) {
+      console.warn('[downloadFileSafely] Falló apertura directa de ventana:', winErr);
+    }
+  }
+
   throw new Error('No se pudo descargar el archivo. Por favor verifique su conexión o elimine y vuelva a adjuntar el documento.');
 };
 
@@ -260,36 +294,68 @@ export const fetchFileBlobSafely = async (
     return await resp.blob();
   }
 
-  const proxyUrl = `/api/download-proxy?url=${encodeURIComponent(fileUrl)}&filename=${encodeURIComponent(fileName)}`;
-  try {
-    const response = await fetch(proxyUrl);
-    if (response.ok) {
-      const blob = await response.blob();
-      if (blob.size > 0) {
+  const proxyUrl = fileUrl ? `/api/download-proxy?url=${encodeURIComponent(fileUrl)}&filename=${encodeURIComponent(fileName)}` : '';
+  if (proxyUrl) {
+    try {
+      const response = await fetch(proxyUrl);
+      if (response.ok) {
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (!contentType.includes('html')) {
+          const blob = await response.blob();
+          if (blob.size > 0) {
+            if (fileName.toLowerCase().endsWith('.pdf')) {
+              const isValid = await isValidPdfBlob(blob);
+              if (!isValid) {
+                throw new FileCorruptedError('El archivo en el servidor está dañado o incompleto.');
+              }
+            }
+            return blob;
+          }
+        }
+      }
+    } catch (proxyErr) {
+      if (proxyErr instanceof FileCorruptedError) throw proxyErr;
+    }
+  }
+
+  const effectivePath = storagePath || extractPathFromFirebaseUrl(fileUrl);
+  if (effectivePath) {
+    try {
+      const { ref, getBlob } = await import('firebase/storage');
+      const { storage } = await import('../firebase');
+      const storageRef = ref(storage, effectivePath);
+      const sdkBlob = await getBlob(storageRef);
+      if (sdkBlob && sdkBlob.size > 0) {
         if (fileName.toLowerCase().endsWith('.pdf')) {
-          const isValid = await isValidPdfBlob(blob);
+          const isValid = await isValidPdfBlob(sdkBlob);
           if (!isValid) {
             throw new FileCorruptedError('El archivo en el servidor está dañado o incompleto.');
           }
         }
-        return blob;
+        return sdkBlob;
       }
+    } catch (sdkErr) {
+      console.warn('[fetchFileBlobSafely] Falló Firebase Storage SDK:', sdkErr);
     }
-  } catch (proxyErr) {
-    if (proxyErr instanceof FileCorruptedError) throw proxyErr;
   }
 
-  const directResponse = await fetch(fileUrl);
-  if (directResponse.ok) {
-    const directBlob = await directResponse.blob();
-    if (directBlob.size > 0) {
-      if (fileName.toLowerCase().endsWith('.pdf')) {
-        const isValid = await isValidPdfBlob(directBlob);
-        if (!isValid) {
-          throw new FileCorruptedError('El archivo en el servidor está dañado o incompleto.');
+  if (fileUrl) {
+    try {
+      const directResponse = await fetch(fileUrl);
+      if (directResponse.ok) {
+        const directBlob = await directResponse.blob();
+        if (directBlob.size > 0) {
+          if (fileName.toLowerCase().endsWith('.pdf')) {
+            const isValid = await isValidPdfBlob(directBlob);
+            if (!isValid) {
+              throw new FileCorruptedError('El archivo en el servidor está dañado o incompleto.');
+            }
+          }
+          return directBlob;
         }
       }
-      return directBlob;
+    } catch (directFetchErr) {
+      if (directFetchErr instanceof FileCorruptedError) throw directFetchErr;
     }
   }
 

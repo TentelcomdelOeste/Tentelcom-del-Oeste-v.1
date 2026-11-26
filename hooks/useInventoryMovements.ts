@@ -25,6 +25,7 @@ import {
   calculateFifoConsumption, 
   calculateFifoReturnRestoration 
 } from '../services/fifoCostService';
+import { VehicleWarehouseItem, VehicleMovement, VehicleMovementItem } from '../types/vehicleWarehouse.types';
 
 export const useInventoryMovements = (currentUser: User | null) => {
   const { authReady } = useUserContext();
@@ -79,11 +80,20 @@ export const useInventoryMovements = (currentUser: User | null) => {
 
   // Transacción: Crear Movimiento + Actualizar Stock + Trazabilidad + Costeo PEPS (FIFO)
   // Soporta payload con múltiples items en `itemsData`
+  // Si es Entrada con destinationType === 'BODEGA_VEHICULAR', incrementa únicamente la bodega vehicular sin afectar Inventario General.
   const addMovement = useCallback(async (movementData: any) => {
     if (!currentUser) throw new Error("No autenticado");
     
     const itemsToProcess: any[] = movementData.items || [];
     if (itemsToProcess.length === 0) throw new Error("No hay items en el movimiento.");
+
+    const isDirectVehicleEntry =
+      movementData.type === 'Entrada' &&
+      movementData.destinationType === 'BODEGA_VEHICULAR';
+
+    if (isDirectVehicleEntry && !movementData.vehiculoId) {
+      throw new Error("Debe seleccionar la Bodega Vehicular destino.");
+    }
 
     try {
       // 0. Pre-fetch dispatch data if it's a return
@@ -164,13 +174,21 @@ export const useInventoryMovements = (currentUser: User | null) => {
             counterSnap = await transaction.get(counterRef);
         }
 
-        // Leer todos los items de inventario
+        // Leer todos los items de inventario general
         const itemRefs = itemsToProcess.map(item => 
             doc(db, "inventory_items", item.inventoryItemId)
         );
         const itemDocs = await Promise.all(
             itemRefs.map(ref => transaction.get(ref))
         );
+
+        // Si es Entrada directa a Bodega Vehicular: leer registros existentes en vehicle_warehouse_items
+        const vehicleItemRefs = isDirectVehicleEntry
+          ? itemsToProcess.map(item => doc(db, "vehicle_warehouse_items", `${movementData.vehiculoId}_${item.inventoryItemId}`))
+          : [];
+        const vehicleItemDocs = isDirectVehicleEntry
+          ? await Promise.all(vehicleItemRefs.map(ref => transaction.get(ref)))
+          : [];
 
         // Si es Salida: leer capas activas para asegurar bloqueo de concurrencia
         const readLayersByItem = new Map<string, InventoryCostLayer[]>();
@@ -215,7 +233,10 @@ export const useInventoryMovements = (currentUser: User | null) => {
             }
         }
 
+        const nowIso = new Date().toISOString();
         const processedItems: MovementItemDetail[] = [];
+        const vehicleItemWrites: { ref: any; payload: VehicleWarehouseItem }[] = [];
+        const vehicleMovementItems: VehicleMovementItem[] = [];
         const dispatchItems = dispatchDoc?.data()?.items || [];
         const costLayersToCreate: InventoryCostLayer[] = [];
         const costLayersToUpdate: { ref: any; data: any }[] = [];
@@ -238,7 +259,48 @@ export const useInventoryMovements = (currentUser: User | null) => {
             
             let newStock = currentStock;
 
-            if (movementData.type === 'Entrada' || movementData.type === 'Devolución') {
+            if (isDirectVehicleEntry) {
+                // Entrada directa a Bodega Vehicular: NO altera el stock de Inventario General
+                newStock = currentStock;
+
+                const vehSnap = vehicleItemDocs[index];
+                const vehRef = vehicleItemRefs[index];
+                const prevVehPhysical = vehSnap && vehSnap.exists() ? Number(vehSnap.data().physicalStock || 0) : 0;
+                const prevVehCommitted = vehSnap && vehSnap.exists() ? Number(vehSnap.data().committedStock || 0) : 0;
+                const newVehPhysical = prevVehPhysical + quantity;
+                const newVehAvailable = Math.max(0, newVehPhysical - prevVehCommitted);
+
+                vehicleItemWrites.push({
+                    ref: vehRef,
+                    payload: {
+                        id: `${movementData.vehiculoId}_${itemRequest.inventoryItemId}`,
+                        vehiculoId: movementData.vehiculoId,
+                        vehiculoPlaca: movementData.vehiculoPlaca || '',
+                        vehiculoAlias: movementData.vehiculoAlias || '',
+                        inventoryItemId: itemRequest.inventoryItemId,
+                        code: itemData.code || itemRequest.inventoryItemCode || '',
+                        description: itemData.description || itemRequest.inventoryItemName || '',
+                        category: itemData.category || 'General',
+                        unit: itemData.unit || 'Unidad',
+                        physicalStock: newVehPhysical,
+                        committedStock: prevVehCommitted,
+                        availableStock: newVehAvailable,
+                        updatedAt: nowIso,
+                        updatedBy: currentUser.email || currentUser.name || 'Sistema'
+                    }
+                });
+
+                vehicleMovementItems.push({
+                    inventoryItemId: itemRequest.inventoryItemId,
+                    code: itemData.code || itemRequest.inventoryItemCode || '',
+                    description: itemData.description || itemRequest.inventoryItemName || '',
+                    quantity,
+                    previousPhysicalStock: prevVehPhysical,
+                    newPhysicalStock: newVehPhysical,
+                    previousCommittedStock: prevVehCommitted,
+                    newCommittedStock: prevVehCommitted
+                });
+            } else if (movementData.type === 'Entrada' || movementData.type === 'Devolución') {
                 newStock = currentStock + quantity;
             } else {
                 if (currentStock < quantity) {
@@ -273,7 +335,7 @@ export const useInventoryMovements = (currentUser: User | null) => {
             let uncoveredQuantity: number | undefined = undefined;
 
             if (movementData.type === 'Entrada') {
-                // Entrada: crear capa de costo independiente vinculada al movimiento
+                // Entrada: crear capa de costo independiente vinculada al movimiento (con alcance de bodega)
                 const unitCostEntry = Number(itemRequest.unitPrice !== undefined ? itemRequest.unitPrice : catalogPrice);
                 const costLayer = prepareEntryCostLayer({
                     movementId: newMovementRef.id,
@@ -284,11 +346,19 @@ export const useInventoryMovements = (currentUser: User | null) => {
                     quantity,
                     unitPrice: unitCostEntry,
                     currency,
-                    provider: movementData.provider,
+                    provider: movementData.provider || '',
                     invoiceReference: movementData.factura || movementData.reference || finalRequestNumber,
                     date: movementData.date,
                     userEmail: currentUser.email || currentUser.name || 'Sistema',
-                    index
+                    index,
+                    ...(isDirectVehicleEntry ? {
+                        destinationType: 'BODEGA_VEHICULAR' as const,
+                        vehiculoId: movementData.vehiculoId,
+                        vehiculoPlaca: movementData.vehiculoPlaca || '',
+                        vehiculoAlias: movementData.vehiculoAlias || ''
+                    } : {
+                        destinationType: 'INVENTARIO_GENERAL' as const
+                    })
                 });
                 costLayersToCreate.push(costLayer);
 
@@ -298,7 +368,7 @@ export const useInventoryMovements = (currentUser: User | null) => {
                 costMethod = 'FIFO';
                 costingStatus = isOnline ? 'CONFIRMED' : 'PENDING_COSTING';
             } else if (movementData.type === 'Salida') {
-                // Salida: consumir capas PEPS
+                // Salida: consumir capas PEPS de Inventario General
                 const availableLayers = readLayersByItem.get(itemRequest.inventoryItemId) || [];
                 const fifoCalc = calculateFifoConsumption({
                     availableLayers,
@@ -314,7 +384,7 @@ export const useInventoryMovements = (currentUser: User | null) => {
                         data: {
                             quantityRemaining: upd.newRemaining,
                             status: upd.newStatus,
-                            updatedAt: new Date().toISOString()
+                            updatedAt: nowIso
                         }
                     });
                 });
@@ -358,7 +428,7 @@ export const useInventoryMovements = (currentUser: User | null) => {
                             data: {
                                 quantityRemaining: upd.newRemaining,
                                 status: upd.newStatus,
-                                updatedAt: new Date().toISOString()
+                                updatedAt: nowIso
                             }
                         });
                     });
@@ -369,7 +439,7 @@ export const useInventoryMovements = (currentUser: User | null) => {
                 }
             }
 
-            processedItems.push({
+            const detailItem: MovementItemDetail = {
                 inventoryItemId: itemRequest.inventoryItemId,
                 inventoryItemCode: itemData.code || 'N/A',
                 inventoryItemName: itemData.description || 'N/A',
@@ -383,27 +453,73 @@ export const useInventoryMovements = (currentUser: User | null) => {
                 total: total,
                 subtotal: subtotal,
                 currency: currency,
-                notes: itemRequest.notes || null,
-                costMethod,
-                costingStatus,
-                fifoLayersConsumed,
-                isFullyCoveredByLayers,
-                uncoveredQuantity
-            });
+                notes: itemRequest.notes || null
+            };
+
+            if (costMethod !== undefined) detailItem.costMethod = costMethod;
+            if (costingStatus !== undefined) detailItem.costingStatus = costingStatus;
+            if (fifoLayersConsumed !== undefined) detailItem.fifoLayersConsumed = fifoLayersConsumed;
+            if (isFullyCoveredByLayers !== undefined) detailItem.isFullyCoveredByLayers = isFullyCoveredByLayers;
+            if (uncoveredQuantity !== undefined) detailItem.uncoveredQuantity = uncoveredQuantity;
+
+            if (isDirectVehicleEntry && vehicleMovementItems[vehicleMovementItems.length - 1]) {
+                const lastVehItem = vehicleMovementItems[vehicleMovementItems.length - 1];
+                detailItem.vehiclePreviousStock = lastVehItem.previousPhysicalStock;
+                detailItem.vehicleNewStock = lastVehItem.newPhysicalStock;
+            }
+
+            processedItems.push(detailItem);
         });
 
         // =========================
         // 3. ESCRITURAS
         // =========================
 
-        // Actualizar items de inventario
-        itemDocs.forEach((itemDoc, index) => {
-            transaction.update(itemDoc.ref, { 
-                stock: processedItems[index].newStock,
-                updatedAt: new Date().toISOString(),
-                updatedBy: currentUser.email 
+        // Actualizar items de Inventario General únicamente cuando NO es entrada directa a Bodega Vehicular
+        if (!isDirectVehicleEntry) {
+            itemDocs.forEach((itemDoc, index) => {
+                transaction.update(itemDoc.ref, { 
+                    stock: processedItems[index].newStock,
+                    updatedAt: nowIso,
+                    updatedBy: currentUser.email 
+                });
             });
-        });
+        } else {
+            // Actualizar / crear stock en Bodega Vehicular destino
+            vehicleItemWrites.forEach(({ ref, payload }) => {
+                transaction.set(ref, payload, { merge: true });
+            });
+
+            // Registrar movimiento correspondiente en vehicle_movements para trazabilidad en Bodegas Vehiculares
+            const vehicleMovRef = doc(collection(db, "vehicle_movements"));
+            const destinationLabel =
+              movementData.destination ||
+              (movementData.vehiculoAlias ? `Bodega Vehicular ${movementData.vehiculoAlias}` : `Bodega Vehicular ${movementData.vehiculoId}`);
+            const originLabel = movementData.provider
+              ? `Proveedor: ${movementData.provider}`
+              : (movementData.origin || 'Entrada Directa');
+
+            const vehicleMovementData: VehicleMovement = {
+                id: vehicleMovRef.id,
+                movementNumber: finalRequestNumber || `MOV-${Date.now().toString().slice(-6)}`,
+                reference: movementData.factura || finalRequestNumber || 'ENTRADA-DIRECTA',
+                type: 'Traslado_Entrada',
+                origin: originLabel,
+                destination: destinationLabel,
+                vehiculoId: movementData.vehiculoId,
+                vehiculoPlaca: movementData.vehiculoPlaca || '',
+                targetVehiculoId: movementData.vehiculoId,
+                targetVehiculoPlaca: movementData.vehiculoPlaca || '',
+                targetVehiculoAlias: movementData.vehiculoAlias || '',
+                items: vehicleMovementItems,
+                date: movementData.date || nowIso.split('T')[0],
+                reason: movementData.observations || `Entrada directa (${finalRequestNumber || ''}) hacia ${destinationLabel}`,
+                performedBy: currentUser.id || currentUser.uid || 'system',
+                performedByName: currentUser.name || currentUser.email || 'Sistema',
+                createdAt: nowIso
+            };
+            transaction.set(vehicleMovRef, vehicleMovementData);
+        }
 
         // Crear capas de costo de Entrada
         costLayersToCreate.forEach(layer => {
@@ -425,18 +541,18 @@ export const useInventoryMovements = (currentUser: User | null) => {
         if (counterRef) {
             transaction.set(counterRef, {
                 lastNumber: nextNumber,
-                updatedAt: new Date().toISOString()
+                updatedAt: nowIso
             }, { merge: true });
         }
 
-        // Crear el documento de movimiento
+        // Crear el documento de movimiento en inventory_movements (Trazabilidad global y por material)
         const mainItem = processedItems[0];
         const isMultiple = processedItems.length > 1;
         const totalMovementCost = processedItems.reduce((acc, it) => acc + (it.costTotal || it.subtotal || 0), 0);
         const totalMovementQty = processedItems.reduce((acc, it) => acc + it.quantity, 0);
         const weightedMovementCost = totalMovementQty > 0 ? (totalMovementCost / totalMovementQty) : mainItem.unitPrice;
 
-        transaction.set(newMovementRef, {
+        const movementPayload: Record<string, any> = {
             ...movementData,
             requestNumber: finalRequestNumber,
             // Datos legacy (usamos el primero o un resumen)
@@ -455,13 +571,29 @@ export const useInventoryMovements = (currentUser: User | null) => {
             costingStatus: mainItem.costingStatus || (isOnline ? 'CONFIRMED' : 'PENDING_COSTING'),
             totalCost: totalMovementCost,
             weightedUnitCost: weightedMovementCost,
-            fifoLayersConsumed: mainItem.fifoLayersConsumed,
+
+            // Destino explícito para entradas
+            destinationType: movementData.type === 'Entrada'
+              ? (isDirectVehicleEntry ? 'BODEGA_VEHICULAR' : 'INVENTARIO_GENERAL')
+              : (movementData.destinationType || null),
+            destination: isDirectVehicleEntry
+              ? (movementData.destination || `Bodega Vehicular ${movementData.vehiculoAlias || movementData.vehiculoId}`)
+              : (movementData.type === 'Entrada' ? 'Inventario General' : (movementData.destination || null)),
+            vehiculoId: isDirectVehicleEntry ? movementData.vehiculoId : (movementData.vehiculoId || null),
+            vehiculoPlaca: isDirectVehicleEntry ? (movementData.vehiculoPlaca || '') : (movementData.vehiculoPlaca || null),
+            vehiculoAlias: isDirectVehicleEntry ? (movementData.vehiculoAlias || '') : (movementData.vehiculoAlias || null),
 
             // Nueva estructura detallada
             items: processedItems,
             
-            createdAt: new Date().toISOString()
-        });
+            createdAt: nowIso
+        };
+
+        if (mainItem.fifoLayersConsumed !== undefined) {
+            movementPayload.fifoLayersConsumed = mainItem.fifoLayersConsumed;
+        }
+
+        transaction.set(newMovementRef, movementPayload);
       }));
       
       return { success: true };
@@ -475,7 +607,7 @@ export const useInventoryMovements = (currentUser: User | null) => {
   /**
    * ACTUALIZACIÓN DE MOVIMIENTO (MODO SEGURO CON AJUSTE DE STOCK)
    * Permite actualizar metadatos y también la lista de items.
-   * Si se cambian items o cantidades, se ajusta el stock actual del inventario basado en la diferencia.
+   * Si se cambian items o cantidades, se ajusta el stock actual del inventario (general o bodega vehicular) basado en la diferencia.
    */
   const updateMovement = useCallback(async (id: string, movementData: any) => {
     if (!currentUser) throw new Error("No autenticado");
@@ -491,6 +623,11 @@ export const useInventoryMovements = (currentUser: User | null) => {
 
             const oldData = movementDoc.data() as InventoryMovement;
             const newItemsData = movementData.items || [];
+            const nowIso = new Date().toISOString();
+
+            const isOldDirectVehicleEntry =
+              oldData.type === 'Entrada' &&
+              (oldData.destinationType === 'BODEGA_VEHICULAR' || Boolean(oldData.vehiculoId));
             
             // 1. Identificar todos los productos involucrados (viejos y nuevos)
             const allItemIds = new Set<string>();
@@ -499,61 +636,137 @@ export const useInventoryMovements = (currentUser: User | null) => {
             newItemsData.forEach((i: any) => allItemIds.add(i.inventoryItemId));
 
             // 2. Leer estado actual de stock para todos los productos
-            const itemRefs = Array.from(allItemIds).map(itemId => doc(db, "inventory_items", itemId));
+            const itemIdsList = Array.from(allItemIds);
+            const itemRefs = itemIdsList.map(itemId => doc(db, "inventory_items", itemId));
             const itemDocs = await Promise.all(itemRefs.map(ref => transaction.get(ref)));
             const inventoryState = new Map<string, any>();
-            itemDocs.forEach(doc => {
-                if (doc.exists()) inventoryState.set(doc.id, doc.data());
+            itemDocs.forEach(docSnap => {
+                if (docSnap.exists()) inventoryState.set(docSnap.id, docSnap.data());
             });
 
-            // 3. Procesar diferenciales de stock
-            // Revertir stock antiguo
-            oldItems.forEach(item => {
-                const invItem = inventoryState.get(item.inventoryItemId);
-                if (invItem) {
-                    if (oldData.type === 'Entrada' || oldData.type === 'Devolución') {
-                        invItem.stock = (invItem.stock || 0) - item.quantity;
-                    } else {
-                        invItem.stock = (invItem.stock || 0) + item.quantity;
-                    }
-                }
-            });
-
-            // Aplicar nuevo stock
-            const processedItems: MovementItemDetail[] = [];
-            newItemsData.forEach((item: any) => {
-                const invItem = inventoryState.get(item.inventoryItemId);
-                if (!invItem) throw new Error(`El producto ${item.inventoryItemCode} no existe.`);
-
-                const quantity = Number(item.quantity);
-                if (movementData.type === 'Entrada' || movementData.type === 'Devolución') {
-                    invItem.stock = (invItem.stock || 0) + quantity;
+            const vehicleItemRefs = isOldDirectVehicleEntry && oldData.vehiculoId
+              ? itemIdsList.map(itemId => doc(db, "vehicle_warehouse_items", `${oldData.vehiculoId}_${itemId}`))
+              : [];
+            const vehicleItemDocs = isOldDirectVehicleEntry && oldData.vehiculoId
+              ? await Promise.all(vehicleItemRefs.map(ref => transaction.get(ref)))
+              : [];
+            const vehicleState = new Map<string, any>();
+            vehicleItemDocs.forEach((docSnap, idx) => {
+                const itemId = itemIdsList[idx];
+                if (docSnap.exists()) {
+                    vehicleState.set(itemId, { ...docSnap.data(), _exists: true, _ref: vehicleItemRefs[idx] });
                 } else {
-                    if ((invItem.stock || 0) < quantity) {
-                        throw new Error(`Stock insuficiente para ${item.inventoryItemName}. Disponible: ${invItem.stock}, Requerido: ${quantity}`);
-                    }
-                    invItem.stock = (invItem.stock || 0) - quantity;
-                }
-
-                processedItems.push({
-                    ...item,
-                    currency: item.currency || (inventoryState.get(item.inventoryItemId)?.currency) || 'USD',
-                    previousStock: (invItem.stock || 0) + (movementData.type === 'Entrada' || movementData.type === 'Devolución' ? -quantity : quantity),
-                    newStock: invItem.stock || 0
-                });
-            });
-
-            // 4. Actualizar inventario
-            itemDocs.forEach(doc => {
-                const updatedItem = inventoryState.get(doc.id);
-                if (updatedItem) {
-                    transaction.update(doc.ref, { 
-                        stock: updatedItem.stock,
-                        updatedAt: new Date().toISOString(),
-                        updatedBy: currentUser.email
+                    vehicleState.set(itemId, {
+                        id: `${oldData.vehiculoId}_${itemId}`,
+                        vehiculoId: oldData.vehiculoId,
+                        vehiculoPlaca: oldData.vehiculoPlaca || '',
+                        vehiculoAlias: oldData.vehiculoAlias || '',
+                        inventoryItemId: itemId,
+                        physicalStock: 0,
+                        committedStock: 0,
+                        availableStock: 0,
+                        _exists: false,
+                        _ref: vehicleItemRefs[idx]
                     });
                 }
             });
+
+            // 3. Procesar diferenciales de stock
+            const processedItems: MovementItemDetail[] = [];
+
+            if (isOldDirectVehicleEntry && oldData.vehiculoId) {
+                // Revertir stock antiguo en Bodega Vehicular
+                oldItems.forEach(item => {
+                    const vehItem = vehicleState.get(item.inventoryItemId);
+                    if (vehItem) {
+                        vehItem.physicalStock = Math.max(0, (vehItem.physicalStock || 0) - item.quantity);
+                    }
+                });
+
+                // Aplicar nuevo stock en Bodega Vehicular (sin tocar Inventario General)
+                newItemsData.forEach((item: any) => {
+                    const invItem = inventoryState.get(item.inventoryItemId);
+                    if (!invItem) throw new Error(`El producto ${item.inventoryItemCode} no existe.`);
+
+                    const vehItem = vehicleState.get(item.inventoryItemId);
+                    const quantity = Number(item.quantity);
+                    const prevPhysical = vehItem ? (vehItem.physicalStock || 0) : 0;
+                    const newPhysical = prevPhysical + quantity;
+                    const committed = vehItem ? (vehItem.committedStock || 0) : 0;
+                    if (vehItem) {
+                        vehItem.physicalStock = newPhysical;
+                        vehItem.availableStock = Math.max(0, newPhysical - committed);
+                        vehItem.code = invItem.code || item.inventoryItemCode || '';
+                        vehItem.description = invItem.description || item.inventoryItemName || '';
+                        vehItem.category = invItem.category || 'General';
+                        vehItem.unit = invItem.unit || 'Unidad';
+                    }
+
+                    processedItems.push({
+                        ...item,
+                        currency: item.currency || invItem.currency || 'USD',
+                        previousStock: invItem.stock || 0,
+                        newStock: invItem.stock || 0,
+                        vehiclePreviousStock: prevPhysical,
+                        vehicleNewStock: newPhysical
+                    });
+                });
+
+                // Guardar cambios en vehicle_warehouse_items
+                vehicleState.forEach((vehItem) => {
+                    const { _exists, _ref, ...cleanData } = vehItem;
+                    transaction.set(_ref, {
+                        ...cleanData,
+                        updatedAt: nowIso,
+                        updatedBy: currentUser.email
+                    }, { merge: true });
+                });
+            } else {
+                // Comportamiento estándar en Inventario General
+                oldItems.forEach(item => {
+                    const invItem = inventoryState.get(item.inventoryItemId);
+                    if (invItem) {
+                        if (oldData.type === 'Entrada' || oldData.type === 'Devolución') {
+                            invItem.stock = (invItem.stock || 0) - item.quantity;
+                        } else {
+                            invItem.stock = (invItem.stock || 0) + item.quantity;
+                        }
+                    }
+                });
+
+                newItemsData.forEach((item: any) => {
+                    const invItem = inventoryState.get(item.inventoryItemId);
+                    if (!invItem) throw new Error(`El producto ${item.inventoryItemCode} no existe.`);
+
+                    const quantity = Number(item.quantity);
+                    if (movementData.type === 'Entrada' || movementData.type === 'Devolución') {
+                        invItem.stock = (invItem.stock || 0) + quantity;
+                    } else {
+                        if ((invItem.stock || 0) < quantity) {
+                            throw new Error(`Stock insuficiente para ${item.inventoryItemName}. Disponible: ${invItem.stock}, Requerido: ${quantity}`);
+                        }
+                        invItem.stock = (invItem.stock || 0) - quantity;
+                    }
+
+                    processedItems.push({
+                        ...item,
+                        currency: item.currency || (inventoryState.get(item.inventoryItemId)?.currency) || 'USD',
+                        previousStock: (invItem.stock || 0) + (movementData.type === 'Entrada' || movementData.type === 'Devolución' ? -quantity : quantity),
+                        newStock: invItem.stock || 0
+                    });
+                });
+
+                itemDocs.forEach(docSnap => {
+                    const updatedItem = inventoryState.get(docSnap.id);
+                    if (updatedItem) {
+                        transaction.update(docSnap.ref, { 
+                            stock: updatedItem.stock,
+                            updatedAt: nowIso,
+                            updatedBy: currentUser.email
+                        });
+                    }
+                });
+            }
 
             // 5. Actualizar movimiento
             const mainItem = processedItems[0] || ({} as any);
@@ -577,15 +790,21 @@ export const useInventoryMovements = (currentUser: User | null) => {
                 projectName: movementData.projectName || null,
                 observations: movementData.observations || '',
                 origin: movementData.origin || '',
+                provider: movementData.provider !== undefined ? movementData.provider : (oldData.provider || null),
                 fdh: movementData.fdh || null,
                 torre: movementData.torre || null,
                 locationDetails: movementData.locationDetails || null,
                 factura: movementData.factura || null,
                 linkedRequestId: movementData.linkedRequestId || null,
-                requestNumber: movementData.requestNumber || null,
+                requestNumber: movementData.requestNumber || oldData.requestNumber || null,
                 dispatchId: movementData.dispatchId || null,
+                destinationType: oldData.destinationType || (movementData.type === 'Entrada' ? 'INVENTARIO_GENERAL' : null),
+                destination: oldData.destination || (movementData.type === 'Entrada' ? 'Inventario General' : null),
+                vehiculoId: oldData.vehiculoId || null,
+                vehiculoPlaca: oldData.vehiculoPlaca || null,
+                vehiculoAlias: oldData.vehiculoAlias || null,
 
-                updatedAt: new Date().toISOString(),
+                updatedAt: nowIso,
                 updatedBy: currentUser.email,
                 version: (oldData.version || 0) + 1
             });

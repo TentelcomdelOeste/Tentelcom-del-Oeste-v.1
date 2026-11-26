@@ -144,6 +144,11 @@ const MovementTraceabilityCard: React.FC<{
             <span className="text-xs font-black text-slate-800 flex items-center gap-1.5 flex-wrap">
               <span>{formattedDate}</span>
               {formattedTime && <span className="text-[10px] text-slate-400 font-semibold">({formattedTime})</span>}
+              {isEntrada && (movement.destinationType === 'BODEGA_VEHICULAR' || movement.vehiculoId) && (
+                <span className="px-2 py-0.5 rounded text-[9px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                  Destino: {movement.destination || (movement.vehiculoAlias ? `Bodega Vehicular ${movement.vehiculoAlias}` : `Bodega Vehicular ${movement.vehiculoId}`)}
+                </span>
+              )}
             </span>
             {movement.requestNumber && (
               <span className="text-[10px] font-black text-blue-700 font-mono truncate">
@@ -286,12 +291,18 @@ const MovementTraceabilityCard: React.FC<{
             </div>
           )}
 
-          {/* CASO 3: ENTRADA DE PROVEEDOR */}
+          {/* CASO 3: ENTRADA DE PROVEEDOR / DIRECTA */}
           {isEntrada && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-emerald-50/30 p-3 rounded-lg border border-emerald-100/60">
               <div>
                 <span className="text-[9px] font-black uppercase text-slate-400 tracking-wider block">Proveedor</span>
                 <span className="font-bold text-slate-800">{movement.provider || movement.origin || 'N/D'}</span>
+              </div>
+              <div>
+                <span className="text-[9px] font-black uppercase text-slate-400 tracking-wider block">Destino</span>
+                <span className={`font-bold ${movement.destinationType === 'BODEGA_VEHICULAR' || movement.vehiculoId ? 'text-blue-700' : 'text-slate-800'}`}>
+                  {movement.destination || (movement.vehiculoId ? `Bodega Vehicular ${movement.vehiculoAlias || movement.vehiculoId}` : 'Inventario General')}
+                </span>
               </div>
               <div>
                 <span className="text-[9px] font-black uppercase text-slate-400 tracking-wider block">Precio Unit. (sin IVA)</span>
@@ -307,7 +318,7 @@ const MovementTraceabilityCard: React.FC<{
               </div>
               <div>
                 <span className="text-[9px] font-black uppercase text-slate-400 tracking-wider block">Factura / Referencia</span>
-                <span className="font-mono font-bold text-slate-800">{movement.reference || movement.requestNumber || 'N/D'}</span>
+                <span className="font-mono font-bold text-slate-800">{(movement as any).factura || movement.reference || movement.requestNumber || 'N/D'}</span>
               </div>
               <div>
                 <span className="text-[9px] font-black uppercase text-slate-400 tracking-wider block">Registrado por</span>

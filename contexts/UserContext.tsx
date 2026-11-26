@@ -73,34 +73,45 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const [isAuthLoading, setIsAuthLoading] = useState(!currentUser);
   const [isAuthResolving, setIsAuthResolving] = useState(true);
   const [authReady, setAuthReady] = useState(false);
+  const [authCycle, setAuthCycle] = useState(0);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [showForcePasswordChangeModal, setShowForcePasswordChangeModal] = useState(false);
   const [userPermisos, setUserPermisos] = useState<any>(currentUser?.permissions || null);
   const authReadyRef = React.useRef(false);
+  const currentUserRef = React.useRef<User | null>(currentUser);
+  const activeFirebaseUidRef = React.useRef<string | null>(null);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
 
   const logout = useCallback(async () => {
     try {
       logger.log("🚪 [UserContext] Logout initiated...");
-      if (currentUser) {
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
         await auditService.logEvent({
-          userId: currentUser.id,
-          userName: currentUser.name,
-          email: currentUser.email,
-          role: currentUser.role,
+          userId: activeUser.id,
+          userName: activeUser.name,
+          email: activeUser.email,
+          role: activeUser.role,
           action: 'logout',
           module: 'Session',
           route: '/logout'
         });
       }
       await signOut(auth);
+      activeFirebaseUidRef.current = null;
+      setFirebaseAuthUser(null);
       setIsLoggedIn(false);
       setCurrentUser(null);
       safeSetCachedUser(null);
       setUserPermisos(null);
       setShowForcePasswordChangeModal(false);
       setIsAuthResolving(false);
-      setAuthReady(false);
-      authReadyRef.current = false;
+      setIsAuthLoading(false);
+      authReadyRef.current = true;
+      setAuthReady(true);
     } catch (error) {
       console.error("Error al cerrar sesión:", error);
     }
@@ -108,19 +119,43 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
 
   const login = useCallback(async (emailOrUsername: string, password: string) => {
     setLoginError(null);
-    const identifier = emailOrUsername.trim().toLowerCase();
+    const rawIdentifier = emailOrUsername.trim();
+    const identifier = rawIdentifier.toLowerCase();
     try {
       let email = identifier;
       if (!identifier.includes('@')) {
         const usersRef = collection(db, "employees");
-        const q = query(usersRef, where("username", "==", identifier));
         const timeoutPromise = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('timeout')), 5000)
         );
         try {
-          const querySnapshot = await Promise.race([getDocs(q), timeoutPromise]) as any;
-          if (querySnapshot.empty) throw new Error("Credenciales inválidas");
-          email = querySnapshot.docs[0].data().email;
+          let querySnapshot = await Promise.race([
+            getDocs(query(usersRef, where("username", "==", identifier))),
+            timeoutPromise
+          ]) as any;
+
+          if (querySnapshot.empty && rawIdentifier !== identifier) {
+            querySnapshot = await Promise.race([
+              getDocs(query(usersRef, where("username", "==", rawIdentifier))),
+              timeoutPromise
+            ]) as any;
+          }
+
+          if (querySnapshot.empty) {
+            const allSnap = await Promise.race([getDocs(usersRef), timeoutPromise]) as any;
+            const matched = allSnap.docs.filter((d: any) => {
+              const uname = (d.data()?.username || '').trim().toLowerCase();
+              return uname === identifier;
+            });
+            if (matched.length === 0) throw new Error("Credenciales inválidas");
+            const activeMatch = matched.find((d: any) => d.data()?.status !== 'archivado' && !d.data()?.isArchived) || matched[0];
+            email = (activeMatch.data().email || '').trim();
+          } else {
+            const activeMatch = querySnapshot.docs.find((d: any) => d.data()?.status !== 'archivado' && !d.data()?.isArchived) || querySnapshot.docs[0];
+            email = (activeMatch.data().email || '').trim();
+          }
+
+          if (!email) throw new Error("Credenciales inválidas");
         } catch (qError: any) {
           if (qError.code === 'permission-denied') {
             throw new Error("El inicio de sesión por nombre de usuario requiere permisos previos. Por favor use su correo electrónico.");
@@ -128,6 +163,8 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
           throw qError;
         }
       }
+      // Limpiar cualquier sesión residual en caché antes de autenticar explícitamente
+      safeSetCachedUser(null);
       await signInWithEmailAndPassword(auth, email, password);
     } catch (error: any) {
       if (
@@ -154,7 +191,8 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     if (!user) return { success: false, message: "No autenticado." };
     try {
       await updatePassword(user, newPassword);
-      await updateDoc(doc(db, "employees", user.uid), { forcePasswordChange: false });
+      const targetDocId = currentUserRef.current?.id || user.uid;
+      await updateDoc(doc(db, "employees", targetDocId), { forcePasswordChange: false });
       setShowForcePasswordChangeModal(false);
       return { success: true };
     } catch (error: any) {
@@ -167,66 +205,124 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     logger.log("⚡ [UserProvider] Auth system mounting.");
 
     let isMounted = true;
-    let fallbackTimeout: NodeJS.Timeout;
+    let fallbackTimeout: ReturnType<typeof setTimeout> | null = null;
     let unsubscribeAuth: (() => void) | null = null;
+
+    const clearPendingTimeout = () => {
+      if (fallbackTimeout) {
+        clearTimeout(fallbackTimeout);
+        fallbackTimeout = null;
+      }
+    };
 
     const configureAuth = async () => {
       logger.log("✅ [UserProvider] Auth system configured via Firebase Init");
 
       if (!isMounted) return;
 
-      unsubscribeAuth = onAuthStateChanged(auth, (firebaseUser) => {
+      unsubscribeAuth = onAuthStateChanged(auth, async (firebaseUser) => {
         if (!isMounted) return;
-
-        // Resetear ambos flags al inicio de cada ciclo de auth
-        setAuthReady(false);
-        authReadyRef.current = false;
 
         logger.log("🔐 [UserProvider] Firebase auth state changed:", firebaseUser ? "In" : "Out");
 
         if (firebaseUser) {
-          // Firebase confirmó sesión real.
-          // authReady=true se establecerá ÚNICAMENTE en el hydration effect
-          // después de cargar perfil + claims. NO establecer aquí.
-          if (fallbackTimeout) clearTimeout(fallbackTimeout);
+          clearPendingTimeout();
+          const isSameAlreadyReadyUser =
+            authReadyRef.current &&
+            activeFirebaseUidRef.current === firebaseUser.uid;
+
+          activeFirebaseUidRef.current = firebaseUser.uid;
           logger.log("✅ [UserProvider] onAuthStateChanged: Got user:", firebaseUser.uid);
+
+          if (!isSameAlreadyReadyUser) {
+            authReadyRef.current = false;
+            setAuthReady(false);
+            setAuthCycle(c => c + 1);
+          }
+
           setFirebaseAuthUser(firebaseUser);
           setIsLoggedIn(true);
           setIsAuthLoading(false);
           setIsAuthResolving(false);
         } else {
-          const hasCache = !!safeGetCachedUser();
+          const cachedUser = safeGetCachedUser();
+          const hasCache = !!cachedUser;
           logger.log("❌ [UserProvider] onAuthStateChanged: Got null. Has cache:", hasCache);
 
           if (hasCache) {
-            logger.log("🏃 [UserProvider] Sustaining session with cache, awaiting stable validation");
+            // Esperar a que Firebase Auth termine de leer su persistencia local (IndexedDB/localStorage)
+            try {
+              if (typeof (auth as any).authStateReady === 'function') {
+                await (auth as any).authStateReady();
+              }
+            } catch {
+              // Ignorar error de authStateReady y continuar evaluación
+            }
+            if (!isMounted) return;
+
+            if (auth.currentUser) {
+              // Se restauró la sesión durante authStateReady
+              return;
+            }
+
+            if (navigator.onLine) {
+              // Con conexión activa y auth.currentUser === null, la sesión en caché está huérfana/expirada.
+              // No debemos dejar authReady=true sin Firebase Auth, porque todos los módulos quedarían vacíos por permission-denied.
+              logger.warn("[Auth] Sesión local sin token válido de Firebase Auth. Limpiando caché huérfana para reautenticación.");
+              activeFirebaseUidRef.current = null;
+              setFirebaseAuthUser(null);
+              setIsLoggedIn(false);
+              setCurrentUser(null);
+              safeSetCachedUser(null);
+              setUserPermisos(null);
+              setIsAuthLoading(false);
+              setIsAuthResolving(false);
+              authReadyRef.current = true;
+              setAuthReady(true);
+              return;
+            }
+
+            // Sin conexión (modo offline real): sostener sesión de caché con periodo de gracia breve
+            logger.log("🏃 [UserProvider] Offline with cache: sustaining cached session");
             setIsAuthResolving(true);
+            authReadyRef.current = false;
             setAuthReady(false);
-            if (fallbackTimeout) clearTimeout(fallbackTimeout);
+            clearPendingTimeout();
 
             fallbackTimeout = setTimeout(() => {
               if (!isMounted) return;
               const fUser = auth.currentUser;
               if (fUser) {
-                // Firebase tiene usuario real — el hydration effect lo procesará
                 setIsAuthResolving(false);
                 setIsAuthLoading(false);
+              } else if (!navigator.onLine) {
+                setIsAuthResolving(false);
+                setIsAuthLoading(false);
+                authReadyRef.current = true;
+                setAuthReady(true);
               } else {
-                // Firebase no restauró sesión en 8 segundos, pero mantenemos sesión de caché
-                console.warn('[Auth] Firebase session restore taking longer than expected');
+                activeFirebaseUidRef.current = null;
+                setFirebaseAuthUser(null);
+                setIsLoggedIn(false);
+                setCurrentUser(null);
+                safeSetCachedUser(null);
                 setIsAuthResolving(false);
                 setIsAuthLoading(false);
-                setAuthReady(true); // Permitir carga de módulos con el usuario de caché
+                authReadyRef.current = true;
+                setAuthReady(true);
               }
-            }, 8000);
+            }, 2500);
           } else {
             logger.log("🚪 [UserProvider] No cache available, confirming logout");
+            clearPendingTimeout();
+            activeFirebaseUidRef.current = null;
             setFirebaseAuthUser(null);
             setIsLoggedIn(false);
             setCurrentUser(null);
             safeSetCachedUser(null);
             setIsAuthLoading(false);
             setIsAuthResolving(false);
+            authReadyRef.current = true;
             setAuthReady(true); // Auth resolvió como "no hay sesión" → mostrar login
           }
         }
@@ -237,32 +333,32 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
 
     return () => {
       isMounted = false;
-      if (fallbackTimeout) clearTimeout(fallbackTimeout);
+      clearPendingTimeout();
       if (unsubscribeAuth) unsubscribeAuth();
     };
   }, []);
 
   // --- HYDRATION & PROFILE SYNC ---
   useEffect(() => {
-    logger.log("🔄 [UserProvider] Hydration effect triggered");
-
-    if (!isLoggedIn) return;
-
     if (!firebaseAuthUser) {
-      if (currentUser) setIsAuthLoading(false);
+      if (isLoggedIn && currentUserRef.current) {
+        setIsAuthLoading(false);
+      }
       return;
     }
 
+    logger.log("🔄 [UserProvider] Hydration effect triggered for:", firebaseAuthUser.uid);
+
     const firebaseUser = firebaseAuthUser;
 
-    // Iniciar obtención de claims en paralelo
-    const claimsPromise = firebaseUser.getIdTokenResult(true).catch((err: any) => {
-      // Claims failure - silenced per user request
+    // Iniciar obtención de claims en paralelo (sin bloquear si el token offline es válido)
+    const claimsPromise = firebaseUser.getIdTokenResult(false).catch((err: any) => {
       logger.error("🔥 [UserProvider] Custom claims load failed, silenced:", err);
       return null;
     });
 
-    if (!currentUser) {
+    const cachedOrCurrent = currentUserRef.current;
+    if (!cachedOrCurrent || cachedOrCurrent.uid !== firebaseUser.uid) {
       const fallbackUser: User = {
         id: firebaseUser.uid,
         uid: firebaseUser.uid,
@@ -278,62 +374,122 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     logger.log("📡 [UserProvider] Attaching profile listener");
 
     let unsubProfile: (() => void) | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let isCancelled = false;
 
-    const syncProfile = async () => {
+    const pickBestEmployeeDoc = (docs: any[]) => {
+      if (!docs || docs.length === 0) return null;
+      return (
+        docs.find((d) => {
+          const data = d.data();
+          return data?.status !== 'archivado' && !data?.isArchived;
+        }) || docs[0]
+      );
+    };
+
+    const resolveEmployeeDocRef = async (): Promise<{
+      ref: ReturnType<typeof doc>;
+      resolved: boolean;
+      transientError: boolean;
+    }> => {
       let targetDocId = firebaseUser.uid;
       let userDocRef = doc(db, "employees", targetDocId);
 
       try {
         const directSnap = await getDoc(userDocRef);
-        if (!directSnap.exists()) {
-          // 1. Intento de búsqueda por campo 'uid'
-          const uidQuery = query(collection(db, "employees"), where("uid", "==", firebaseUser.uid));
-          const uidSnap = await getDocs(uidQuery);
+        if (directSnap.exists()) {
+          return { ref: userDocRef, resolved: true, transientError: false };
+        }
 
-          if (!uidSnap.empty && uidSnap.docs.length === 1) {
-            targetDocId = uidSnap.docs[0].id;
-            userDocRef = doc(db, "employees", targetDocId);
-          } else {
-            // 2. Búsqueda secundaria por correo electrónico
-            const userEmail = (firebaseUser.email || '').trim().toLowerCase();
-            if (userEmail) {
-              const emailQuery = query(collection(db, "employees"), where("email", "==", userEmail));
-              const emailSnap = await getDocs(emailQuery);
-
-              if (!emailSnap.empty) {
-                if (emailSnap.docs.length === 1) {
-                  const matchedDoc = emailSnap.docs[0];
-                  targetDocId = matchedDoc.id;
-                  userDocRef = doc(db, "employees", targetDocId);
-
-                  // Asociar el UID de Firebase Authentication si aún no está asignado
-                  const matchedData = matchedDoc.data();
-                  if (matchedData.uid !== firebaseUser.uid) {
-                    try {
-                      await updateDoc(userDocRef, { uid: firebaseUser.uid });
-                      logger.log(`✅ Associated Auth UID ${firebaseUser.uid} with employee doc ${targetDocId}`);
-                    } catch (updErr) {
-                      logger.error("Error updating employee with uid:", updErr);
-                    }
-                  }
-                } else {
-                  logger.warn(`⚠️ Multiple employees (${emailSnap.docs.length}) found for email ${userEmail}. UID association skipped.`);
-                }
-              }
-            }
+        // 1. Búsqueda por campo 'uid'
+        const uidSnap = await getDocs(
+          query(collection(db, "employees"), where("uid", "==", firebaseUser.uid))
+        );
+        if (!uidSnap.empty) {
+          const matchedDoc = pickBestEmployeeDoc(uidSnap.docs);
+          if (matchedDoc) {
+            return {
+              ref: doc(db, "employees", matchedDoc.id),
+              resolved: true,
+              transientError: false
+            };
           }
         }
+
+        // 2. Búsqueda por correo electrónico (minúsculas y formato original)
+        const rawEmail = (firebaseUser.email || '').trim();
+        const userEmail = rawEmail.toLowerCase();
+
+        if (userEmail) {
+          let emailSnap = await getDocs(
+            query(collection(db, "employees"), where("email", "==", userEmail))
+          );
+
+          if (emailSnap.empty && rawEmail && rawEmail !== userEmail) {
+            emailSnap = await getDocs(
+              query(collection(db, "employees"), where("email", "==", rawEmail))
+            );
+          }
+
+          let matchedDoc = !emailSnap.empty ? pickBestEmployeeDoc(emailSnap.docs) : null;
+
+          // 3. Fallback insensible a mayúsculas/espacios sobre colección employees
+          if (!matchedDoc) {
+            const allEmployeesSnap = await getDocs(collection(db, "employees"));
+            const candidates = allEmployeesSnap.docs.filter((d) => {
+              const data = d.data();
+              const docEmail = (data?.email || '').trim().toLowerCase();
+              return data?.uid === firebaseUser.uid || (docEmail && docEmail === userEmail);
+            });
+            matchedDoc = pickBestEmployeeDoc(candidates);
+          }
+
+          if (matchedDoc) {
+            targetDocId = matchedDoc.id;
+            userDocRef = doc(db, "employees", targetDocId);
+
+            // Asociar el UID de Firebase Authentication si aún no está asignado
+            const matchedData = matchedDoc.data();
+            if (matchedData?.uid !== firebaseUser.uid) {
+              try {
+                await updateDoc(userDocRef, { uid: firebaseUser.uid });
+                logger.log(`✅ Associated Auth UID ${firebaseUser.uid} with employee doc ${targetDocId}`);
+              } catch (updErr) {
+                logger.error("Error updating employee with uid:", updErr);
+              }
+            }
+
+            return { ref: userDocRef, resolved: true, transientError: false };
+          }
+        }
+
+        return { ref: userDocRef, resolved: false, transientError: false };
       } catch (resErr) {
         logger.error("Error resolving employee document ID:", resErr);
+        return { ref: userDocRef, resolved: false, transientError: true };
+      }
+    };
+
+    const syncProfile = async (attempt: number = 0) => {
+      const resolution = await resolveEmployeeDocRef();
+      if (isCancelled) return;
+
+      // Si hubo un error transitorio de red/IndexedDB al resolver, reintentar antes de asumir "no encontrado"
+      if (resolution.transientError && attempt < 2) {
+        retryTimer = setTimeout(() => {
+          if (!isCancelled) syncProfile(attempt + 1);
+        }, 800 * (attempt + 1));
+        return;
       }
 
-      if (isCancelled) return;
+      const userDocRef = resolution.ref;
 
       unsubProfile = onSnapshot(
         userDocRef,
         { includeMetadataChanges: true },
         (docSnap) => {
+          if (isCancelled) return;
+
           if (docSnap.exists()) {
             const userData = docSnap.data() as Employee;
             const isActiveUser = userData.status === "activo" || userData.isActive === true;
@@ -366,6 +522,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
               logger.log("⚠️ [UserProvider] Account inactive (confirmed by server), logging out.");
               logout();
               setLoginError("Usuario sin acceso");
+              return;
             }
 
             setShowForcePasswordChangeModal(
@@ -392,14 +549,13 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
                 });
               });
             }
-
           } else {
-            if (!docSnap.metadata.fromCache && networkProbe.isOnline()) {
+            if (!docSnap.metadata.fromCache && networkProbe.isOnline() && !resolution.transientError) {
               logger.log("⚠️ [UserProvider] User not found in Firestore (confirmed by server).");
               logout();
               setLoginError("Usuario no encontrado");
             } else {
-              logger.log("⚠️ [UserProvider] User doc from cache or offline.");
+              logger.log("⚠️ [UserProvider] User doc from cache, offline, or transient error.");
               if (!authReadyRef.current) {
                 authReadyRef.current = true;
                 setAuthReady(true);
@@ -410,7 +566,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
         },
         (error) => {
           logger.error("🔥 [UserProvider] Profile sync error:", error);
-          if (currentUser) {
+          if (currentUserRef.current) {
             setIsAuthLoading(false);
             if (!authReadyRef.current) {
               authReadyRef.current = true;
@@ -428,9 +584,10 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
 
     return () => {
       isCancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
       if (unsubProfile) unsubProfile();
     };
-  }, [currentUser?.id, firebaseAuthUser?.uid]);
+  }, [firebaseAuthUser?.uid, authCycle, isLoggedIn, logout]);
 
   const contextValue = useMemo(() => {
     return ({

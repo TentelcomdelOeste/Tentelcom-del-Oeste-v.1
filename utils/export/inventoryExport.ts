@@ -457,6 +457,13 @@ export const exportMovementToPdf = async (movement: InventoryMovement, linkedReq
       doc.text(`Factura:`, margin + 300, boxY + 40);
       doc.setFont('helvetica', 'normal');
       doc.text(`${movement.factura || '---'}`, margin + 370, boxY + 40);
+
+      if (movement.destinationType === 'BODEGA_VEHICULAR' || movement.vehiculoId) {
+          doc.setFont('helvetica', 'bold');
+          doc.text(`DESTINO:`, margin + 10, boxY + 60);
+          doc.setFont('helvetica', 'normal');
+          doc.text(`${movement.destination || `Bodega Vehicular ${movement.vehiculoAlias || movement.vehiculoId}`}`, margin + 90, boxY + 60);
+      }
   } else {
       doc.setFont('helvetica', 'bold');
       doc.text(`Proyecto:`, margin + 10, boxY + 20);

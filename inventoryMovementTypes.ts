@@ -24,6 +24,8 @@ export interface MovementItemDetail {
   subtotal?: number;
   currency?: 'USD' | 'CRC';
   notes?: string | null;
+  vehiclePreviousStock?: number;
+  vehicleNewStock?: number;
 }
 
 export interface InventoryMovement {
@@ -69,11 +71,15 @@ export interface InventoryMovement {
   weightedUnitCost?: number;
   fifoLayersConsumed?: FifoLayerConsumption[];
 
-  // Campos para trazabilidad de asignación de herramientas
+  // Campos para trazabilidad de asignación de herramientas y destino directo a bodega vehicular
   isAssignment?: boolean;
   subtype?: string;
   originType?: string;
   destination?: string;
+  destinationType?: 'INVENTARIO_GENERAL' | 'BODEGA_VEHICULAR';
+  vehiculoId?: string | null;
+  vehiculoPlaca?: string | null;
+  vehiculoAlias?: string | null;
   recipientName?: string;
   recipientType?: string;
   initialCondition?: string;

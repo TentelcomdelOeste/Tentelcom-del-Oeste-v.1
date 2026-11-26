@@ -17,6 +17,10 @@ export interface InventoryCostLayer {
   iva?: number;
   taxRate?: number; // e.g. 0.13
   status: 'active' | 'exhausted';
+  destinationType?: 'INVENTARIO_GENERAL' | 'BODEGA_VEHICULAR';
+  vehiculoId?: string;
+  vehiculoPlaca?: string;
+  vehiculoAlias?: string;
   createdAt: string; // ISO String timestamp for deterministic tie-breaker
   createdBy: string;
   updatedAt: string; // ISO String timestamp

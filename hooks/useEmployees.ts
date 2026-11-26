@@ -34,6 +34,7 @@ export const useEmployees = () => {
         return empList;
       }).catch(error => {
         console.error("Error fetching employees:", error);
+        employeesPromise = null;
         return [];
       });
     }

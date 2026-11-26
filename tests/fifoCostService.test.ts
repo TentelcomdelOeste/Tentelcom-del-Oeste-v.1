@@ -3,7 +3,8 @@ import {
   sortLayersDeterministically, 
   calculateFifoConsumption, 
   calculateFifoReturnRestoration,
-  generateCostLayerId
+  generateCostLayerId,
+  isGeneralWarehouseLayer
 } from '../services/fifoCostService';
 import { 
   diagnoseHistoricalLayers, 
@@ -315,6 +316,123 @@ function runTests() {
     assert(itemDiag.currentCoveredQty === 100, 'Prueba 7: Ya está 100% cubierto por capa existente');
     assert(itemDiag.layersToCreate.length === 0, 'Prueba 7: No crea capas duplicadas');
     assert(itemDiag.statusAfter === 'OK', 'Prueba 7: Estado final permanece en OK');
+  }
+
+  // PRUEBA 8: Capa PEPS de Entrada Directa a Bodega Vehicular (Aislada del Inventario General)
+  {
+    const generalLayer = prepareEntryCostLayer({
+      movementId: 'MOV-GEN-1',
+      itemId: 'ITEM-V1',
+      itemCode: 'TC008',
+      quantity: 20,
+      unitPrice: 2312.5,
+      currency: 'CRC',
+      provider: 'CORPORACION SUMMATEL S. A.',
+      invoiceReference: 'FAC-100',
+      date: '2026-11-01',
+      userEmail: 'test@tentelcom.com',
+      destinationType: 'INVENTARIO_GENERAL'
+    });
+
+    const vehicleU6Layer = prepareEntryCostLayer({
+      movementId: 'MOV-VEH-U6',
+      itemId: 'ITEM-V1',
+      itemCode: 'TC008',
+      quantity: 10,
+      unitPrice: 2500,
+      currency: 'CRC',
+      provider: 'DITESA',
+      invoiceReference: 'FAC-200',
+      date: '2026-11-02',
+      userEmail: 'test@tentelcom.com',
+      destinationType: 'BODEGA_VEHICULAR',
+      vehiculoId: 'U6',
+      vehiculoPlaca: 'CL 255409',
+      vehiculoAlias: 'U6 - HYUNDAI HD'
+    });
+
+    assert(isGeneralWarehouseLayer(generalLayer) === true, 'Prueba 8: Capa de Inventario General se identifica como general');
+    assert(isGeneralWarehouseLayer(vehicleU6Layer) === false, 'Prueba 8: Capa de Bodega Vehicular U6 NO contamina Inventario General');
+    assert(vehicleU6Layer.unitCost === 2500 && vehicleU6Layer.currency === 'CRC', 'Prueba 8: Capa U6 conserva precio real y moneda');
+    assert(vehicleU6Layer.vehiculoId === 'U6' && vehicleU6Layer.destinationType === 'BODEGA_VEHICULAR', 'Prueba 8: Capa U6 conserva trazabilidad de unidad destino');
+
+    // Una salida de 25 unidades desde Inventario General solo debe consumir las 20 de generalLayer (las 5 restantes usan fallback), jamás tocar vehicleU6Layer
+    const { result: genSalida, layerUpdates: genUpdates } = calculateFifoConsumption({
+      availableLayers: [generalLayer, vehicleU6Layer],
+      requestedQuantity: 25,
+      catalogFallbackPrice: 2400,
+      itemCurrency: 'CRC'
+    });
+
+    assert(genUpdates.length === 1 && genUpdates[0].layerId === generalLayer.id, 'Prueba 8: Salida de Inventario General no consume capa de Bodega Vehicular U6');
+    assert(genSalida.uncoveredQuantity === 5, 'Prueba 8: Inventario General reporta 5u sin cobertura sin tomar stock de U6');
+
+    // Consumo futuro scoped a Bodega Vehicular U6 sí puede usar la capa de U6
+    const { result: u6Salida, layerUpdates: u6Updates } = calculateFifoConsumption({
+      availableLayers: [generalLayer, vehicleU6Layer],
+      requestedQuantity: 4,
+      catalogFallbackPrice: 2400,
+      itemCurrency: 'CRC',
+      warehouseScope: { destinationType: 'BODEGA_VEHICULAR', vehiculoId: 'U6' }
+    });
+
+    assert(u6Updates.length === 1 && u6Updates[0].layerId === vehicleU6Layer.id, 'Prueba 8: Consumo en U6 utiliza su propia capa PEPS');
+    assert(u6Salida.totalCost === 10000 && u6Updates[0].newRemaining === 6, 'Prueba 8: Consumo en U6 calcula 4 * 2500 = 10000 y deja 6u restantes');
+  }
+
+  // PRUEBA 9: Reconstrucción Histórica PEPS ignora Entradas Directas a Bodega Vehicular
+  {
+    const tcItem: InventoryItem = {
+      id: 'item_gen_v',
+      code: 'TC_GV',
+      description: 'CABLE DROP',
+      stock: 10,
+      price: 100,
+      currency: 'CRC'
+    };
+
+    const genEntry: InventoryMovement = {
+      id: 'MOV-G1',
+      type: 'Entrada',
+      inventoryItemId: 'item_gen_v',
+      quantity: 10,
+      unitPrice: 100,
+      currency: 'CRC',
+      date: '2026-11-01',
+      destinationType: 'INVENTARIO_GENERAL'
+    };
+
+    const vehEntry: InventoryMovement = {
+      id: 'MOV-V1',
+      type: 'Entrada',
+      inventoryItemId: 'item_gen_v',
+      quantity: 50,
+      unitPrice: 120,
+      currency: 'CRC',
+      date: '2026-11-02',
+      destinationType: 'BODEGA_VEHICULAR',
+      vehiculoId: 'U6'
+    };
+
+    const vehLayer = prepareEntryCostLayer({
+      movementId: 'MOV-V1',
+      itemId: 'item_gen_v',
+      itemCode: 'TC_GV',
+      quantity: 50,
+      unitPrice: 120,
+      currency: 'CRC',
+      date: '2026-11-02',
+      userEmail: 'test@tentelcom.com',
+      destinationType: 'BODEGA_VEHICULAR',
+      vehiculoId: 'U6'
+    });
+
+    const diag = diagnoseHistoricalLayers([tcItem], [genEntry, vehEntry], [vehLayer]);
+    const itemDiag = diag.itemDiagnostics[0];
+
+    assert(itemDiag.currentCoveredQty === 0, 'Prueba 9: Capa de Bodega Vehicular no se suma como cobertura de Inventario General');
+    assert(itemDiag.projectedCoveredQty === 10 && itemDiag.layersToCreate.length === 1, 'Prueba 9: Reconstrucción solo crea capa para la entrada de Inventario General (10u @ ₡100)');
+    assert(itemDiag.layersToCreate[0].movementId === 'MOV-G1', 'Prueba 9: Capa reconstruida corresponde exclusivamente a MOV-G1');
   }
 
   console.log('\n=====================================================');

@@ -16,6 +16,7 @@ import {
   fetchAllInventoryDataFromFirestore,
   GlobalReconstructionDiagnostic 
 } from '../services/historicalLayerReconstructionService';
+import { isGeneralWarehouseLayer } from '../services/fifoCostService';
 
 interface ReconcileInventoryModalProps {
   show: boolean;
@@ -69,7 +70,7 @@ export const ReconcileInventoryModal: React.FC<ReconcileInventoryModalProps> = (
   // Análisis de Conciliación por Artículo en Tiempo Real
   const reconciliationData = useMemo(() => {
     return items.map(item => {
-      const itemLayers = initialCostLayers.filter(l => l.inventoryItemId === item.id && l.status === 'active');
+      const itemLayers = initialCostLayers.filter(l => l.inventoryItemId === item.id && l.status === 'active' && isGeneralWarehouseLayer(l));
       const coveredQty = itemLayers.reduce((sum, l) => sum + (l.quantityRemaining || 0), 0);
       const physicalStock = Math.max(0, item.stock || 0);
 

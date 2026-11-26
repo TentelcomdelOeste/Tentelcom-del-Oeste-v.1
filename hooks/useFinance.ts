@@ -7,6 +7,8 @@ import { useConfirm } from '../design-system';
 import { serverTimestamp } from 'firebase/firestore';
 import { logWorkHistoryEvent, logAdminEvent } from '../modules/finance/payroll/services/useEmployeeHistory';
 import { clearEmployeesCache } from './useEmployees';
+import { useUserContext } from '../contexts/UserContext';
+import { auth } from '../firebase';
 
 export interface FinanceFilters {
   year?: string;
@@ -16,6 +18,7 @@ export interface FinanceFilters {
 }
 
 export const useFinance = (currentUser: User | null, filters?: FinanceFilters) => {
+  const { authReady } = useUserContext();
   const [data, setData] = useState<FinanceData>({ employees: [], absenceRecords: [], payStubs: [], automaticAdjustments: [] });
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +26,7 @@ export const useFinance = (currentUser: User | null, filters?: FinanceFilters) =
   const confirm = useConfirm();
 
   useEffect(() => {
-    if (!currentUser?.uid) {
+    if (!authReady || !currentUser?.uid || (!auth.currentUser && navigator.onLine)) {
       setIsLoading(false);
       return;
     }
@@ -102,7 +105,7 @@ export const useFinance = (currentUser: User | null, filters?: FinanceFilters) =
       unsubStubs();
       unsubAdjustments();
     };
-  }, [currentUser?.uid, currentUser?.role, currentUser?.email, JSON.stringify(filters)]);
+  }, [authReady, currentUser?.uid, currentUser?.role, currentUser?.email, JSON.stringify(filters)]);
 
   const addOrUpdateEmployee = useCallback(async (employeeData: Partial<Omit<Employee, 'id'>>, id?: string): Promise<{ success: boolean; message?: string; }> => {
     try {

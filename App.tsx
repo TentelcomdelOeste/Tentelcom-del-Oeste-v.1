@@ -497,6 +497,7 @@ function App() {
   const isLoggedIn = context?.isLoggedIn;
   const login = context?.login;
   const loginError = context?.loginError;
+  const setLoginError = context?.setLoginError;
   const currentUser = context?.currentUser;
   const logout = context?.logout;
   const authReady = context?.authReady || false;
@@ -972,8 +973,12 @@ function App() {
               <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1.5 ml-1">Correo electrónico</label>
               <input
                 type="text"
+                autoComplete="username"
                 value={loginEmail}
-                onChange={e => setLoginEmail(e.target.value)}
+                onChange={e => {
+                  setLoginEmail(e.target.value);
+                  if (loginError) setLoginError?.(null);
+                }}
                 placeholder="Usuario o correo electrónico"
                 className="w-full px-4 py-3.5 rounded-2xl bg-slate-50 border border-slate-200 outline-none focus:ring-4 focus:ring-blue-100 font-bold text-xs text-blue-950 placeholder:text-slate-400 transition-all disabled:bg-slate-100"
                 required
@@ -985,8 +990,12 @@ function App() {
               <div className="relative">
                 <input
                   type={showLoginPassword ? "text" : "password"}
+                  autoComplete="current-password"
                   value={loginPassword}
-                  onChange={e => setLoginPassword(e.target.value)}
+                  onChange={e => {
+                    setLoginPassword(e.target.value);
+                    if (loginError) setLoginError?.(null);
+                  }}
                   placeholder="Contraseña"
                   className="w-full px-4 py-3.5 rounded-2xl bg-slate-50 border border-slate-200 outline-none focus:ring-4 focus:ring-blue-100 font-bold text-xs text-blue-950 placeholder:text-slate-400 transition-all disabled:bg-slate-100"
                   required

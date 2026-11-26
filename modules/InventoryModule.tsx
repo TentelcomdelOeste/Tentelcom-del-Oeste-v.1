@@ -30,6 +30,7 @@ import {
   Select
 } from '../design-system';
 import { useInventoryCostLayers } from '../hooks/useInventoryCostLayers';
+import { isGeneralWarehouseLayer } from '../services/fifoCostService';
 
 const EXCHANGE_RATE_LIST_VIEW = 515.0;
 
@@ -135,7 +136,7 @@ const InventoryModule: React.FC<InventoryModuleProps> = ({ currentUser, selected
       const detailsMap = new Map<string, InventoryValuationDetail>();
 
       items.forEach(item => {
-          const itemLayers = costLayers.filter(l => l.inventoryItemId === item.id && l.status === 'active');
+          const itemLayers = costLayers.filter(l => l.inventoryItemId === item.id && l.status === 'active' && isGeneralWarehouseLayer(l));
           const coveredQty = itemLayers.reduce((sum, l) => sum + (l.quantityRemaining || 0), 0);
           const physicalStock = item.stock || 0;
           const uncoveredQty = Math.max(0, physicalStock - coveredQty);

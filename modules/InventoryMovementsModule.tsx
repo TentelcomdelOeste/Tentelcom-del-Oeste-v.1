@@ -153,7 +153,10 @@ const InventoryMovementsModule: React.FC<InventoryMovementsModuleProps> = ({ cur
             (m.observations && m.observations.toLowerCase().includes(search)) ||
             (m.projectName && m.projectName.toLowerCase().includes(search)) ||
             (m.origin && m.origin.toLowerCase().includes(search)) ||
+            (m.provider && m.provider.toLowerCase().includes(search)) ||
             (m.destination && m.destination.toLowerCase().includes(search)) ||
+            (m.vehiculoId && m.vehiculoId.toLowerCase().includes(search)) ||
+            (m.vehiculoAlias && m.vehiculoAlias.toLowerCase().includes(search)) ||
             (m.recipientName && m.recipientName.toLowerCase().includes(search)) ||
             (m.subtype && m.subtype.toLowerCase().includes(search)) ||
             (m.reference && m.reference.toLowerCase().includes(search)) ||
@@ -307,6 +310,11 @@ const InventoryMovementsModule: React.FC<InventoryMovementsModuleProps> = ({ cur
                         <span className="text-[10px] text-blue-600 font-medium">
                             {m.provider || 'Proveedor no especificado'}
                         </span>
+                        {(m.destinationType === 'BODEGA_VEHICULAR' || m.vehiculoId) && (
+                            <span className="text-[10px] text-emerald-700 font-bold mt-0.5">
+                                Destino: {m.destination || `Bodega Vehicular ${m.vehiculoAlias || m.vehiculoId}`}
+                            </span>
+                        )}
                     </div>
                 );
             }
@@ -327,9 +335,16 @@ const InventoryMovementsModule: React.FC<InventoryMovementsModuleProps> = ({ cur
             }
 
             return (
-                <span className="text-xs font-medium text-slate-700">
-                    {normalizeOrigin(m.origin || '---')}
-                </span>
+                <div className="flex flex-col">
+                    <span className="text-xs font-medium text-slate-700">
+                        {normalizeOrigin(m.origin || '---')}
+                    </span>
+                    {m.type === 'Entrada' && (m.destinationType === 'BODEGA_VEHICULAR' || m.vehiculoId) && (
+                        <span className="text-[10px] text-emerald-700 font-bold mt-0.5">
+                            Destino: {m.destination || `Bodega Vehicular ${m.vehiculoAlias || m.vehiculoId}`}
+                        </span>
+                    )}
+                </div>
             );
         }
     },

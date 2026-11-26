@@ -21,6 +21,14 @@ export function generateCostLayerId(movementId: string, itemId: string, index: n
 }
 
 /**
+ * Determina si una capa de costo pertenece al Inventario General (excluyendo bodegas vehiculares).
+ * Compatible hacia atrás con capas históricas que no tienen `destinationType` ni `vehiculoId`.
+ */
+export function isGeneralWarehouseLayer(layer: InventoryCostLayer): boolean {
+  return layer.destinationType !== 'BODEGA_VEHICULAR' && !layer.vehiculoId;
+}
+
+/**
  * Prepara el documento de Capa de Costo para una Entrada válida.
  */
 export function prepareEntryCostLayer(params: {
@@ -40,6 +48,10 @@ export function prepareEntryCostLayer(params: {
   date: string; // YYYY-MM-DD
   userEmail: string;
   index?: number;
+  destinationType?: 'INVENTARIO_GENERAL' | 'BODEGA_VEHICULAR';
+  vehiculoId?: string;
+  vehiculoPlaca?: string;
+  vehiculoAlias?: string;
 }): InventoryCostLayer {
   const {
     movementId,
@@ -57,7 +69,11 @@ export function prepareEntryCostLayer(params: {
     taxRate = 0.13,
     date,
     userEmail,
-    index = 0
+    index = 0,
+    destinationType,
+    vehiculoId,
+    vehiculoPlaca,
+    vehiculoAlias
   } = params;
 
   const validQty = Math.max(0, Number(quantity) || 0);
@@ -65,7 +81,7 @@ export function prepareEntryCostLayer(params: {
   const nowIso = new Date().toISOString();
   const layerId = generateCostLayerId(movementId, itemId, index);
 
-  return {
+  const layer: InventoryCostLayer = {
     id: layerId,
     inventoryItemId: itemId,
     inventoryItemCode: itemCode,
@@ -88,6 +104,21 @@ export function prepareEntryCostLayer(params: {
     createdBy: userEmail || 'Sistema',
     updatedAt: nowIso
   };
+
+  if (destinationType) {
+    layer.destinationType = destinationType;
+  }
+  if (vehiculoId) {
+    layer.vehiculoId = vehiculoId;
+  }
+  if (vehiculoPlaca) {
+    layer.vehiculoPlaca = vehiculoPlaca;
+  }
+  if (vehiculoAlias) {
+    layer.vehiculoAlias = vehiculoAlias;
+  }
+
+  return layer;
 }
 
 /**
@@ -128,6 +159,10 @@ export function calculateFifoConsumption(params: {
   catalogFallbackPrice: number;
   itemCurrency?: 'USD' | 'CRC';
   isOnline?: boolean;
+  warehouseScope?: {
+    destinationType?: 'INVENTARIO_GENERAL' | 'BODEGA_VEHICULAR';
+    vehiculoId?: string;
+  };
 }): {
   result: FifoConsumptionResult;
   layerUpdates: LayerUpdate[];
@@ -137,16 +172,23 @@ export function calculateFifoConsumption(params: {
     requestedQuantity,
     catalogFallbackPrice,
     itemCurrency = 'USD',
-    isOnline = true
+    isOnline = true,
+    warehouseScope
   } = params;
 
   const totalNeeded = Math.max(0, Number(requestedQuantity) || 0);
   let remainingToConsume = totalNeeded;
   let totalCostAcc = 0;
 
-  const sortedLayers = sortLayersDeterministically(
-    availableLayers.filter(l => l.status === 'active' && l.quantityRemaining > 0)
-  );
+  const scopedLayers = availableLayers.filter(l => {
+    if (l.status !== 'active' || l.quantityRemaining <= 0) return false;
+    if (warehouseScope?.destinationType === 'BODEGA_VEHICULAR' && warehouseScope.vehiculoId) {
+      return l.destinationType === 'BODEGA_VEHICULAR' && l.vehiculoId === warehouseScope.vehiculoId;
+    }
+    return isGeneralWarehouseLayer(l);
+  });
+
+  const sortedLayers = sortLayersDeterministically(scopedLayers);
 
   const layersConsumed: FifoLayerConsumption[] = [];
   const layerUpdates: LayerUpdate[] = [];

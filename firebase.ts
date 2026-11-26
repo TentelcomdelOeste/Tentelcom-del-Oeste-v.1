@@ -1,6 +1,6 @@
 import { initializeApp } from "firebase/app";
 import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, getAuth } from "firebase/auth";
-import { initializeFirestore, persistentLocalCache, memoryLocalCache, getFirestore } from "firebase/firestore";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache, getFirestore } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import { getMessaging, onMessage, isSupported } from "firebase/messaging";
 import firebaseConfigJson from './firebase-applet-config.json'; // Import config
@@ -29,11 +29,11 @@ try {
   auth = getAuth(app);
 }
 
-// Safely initialize Firestore with fallback to memory cache if persistent cache (IndexedDB) is blocked
+// Safely initialize Firestore with multi-tab IndexedDB manager and fallback to memory cache
 let db: any;
 try {
   db = initializeFirestore(app, {
-    localCache: persistentLocalCache()
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
   }, firebaseConfigJson.firestoreDatabaseId || "(default)");
 } catch (error) {
   console.warn("[Firebase] initializeFirestore with persistentLocalCache failed. Falling back to memoryLocalCache.", error);
