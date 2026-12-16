@@ -18,16 +18,20 @@ export function useLocalCollection(collectionName: string): LocalDocument[] {
     const subscribe = useCallback((onStoreChange: () => void) => {
         // Initial fetch to populate cache if empty
         if (!collectionCache.has(collectionName)) {
-            localDocStore.getLocalCollection(collectionName).then(docs => {
-                collectionCache.set(collectionName, { docs, version: Date.now() });
-                onStoreChange();
+            localDocStore.getLocalCollectionIfReady(collectionName).then(docs => {
+                if (docs !== null) {
+                    collectionCache.set(collectionName, { docs, version: Date.now() });
+                    onStoreChange();
+                }
             });
         }
 
         // Subscribe to localDocStore notifications
         return localDocStore.subscribe(collectionName, async () => {
             try {
-                const docs = await localDocStore.getLocalCollection(collectionName);
+                const docs = await localDocStore.getLocalCollectionIfReady(collectionName);
+                // Si la lectura local sufrió timeout, mantener la vista actual sin vaciarla a []
+                if (docs === null) return;
                 collectionCache.set(collectionName, { docs, version: Date.now() });
                 onStoreChange();
             } catch (error) {

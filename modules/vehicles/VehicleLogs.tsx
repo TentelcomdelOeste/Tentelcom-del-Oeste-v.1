@@ -82,6 +82,300 @@ interface VehicleLogsProps {
   onClearSelectedId?: () => void;
 }
 
+type PopoverController = {
+  stateRef: React.MutableRefObject<{ activeId: string | null; hoveredId: string | null }>;
+  listenersRef: React.MutableRefObject<Set<() => void>>;
+  notify: () => void;
+};
+
+interface GastosCellProps {
+  total: number;
+  breakdown: any[];
+  isOpen: boolean;
+  onToggle: () => void;
+  onHover: (hover: boolean) => void;
+  onAnalysisClick: () => void;
+}
+
+const GastosCell = React.memo(function GastosCell({
+  total,
+  breakdown,
+  isOpen,
+  onToggle,
+  onHover,
+  onAnalysisClick
+}: GastosCellProps) {
+  const triggerRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const hoverTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  const [coords, setCoords] = useState<{
+    top: number;
+    left: number;
+    placement: 'top' | 'bottom';
+    isVisible: boolean;
+  }>({
+    top: 0,
+    left: 0,
+    placement: 'bottom',
+    isVisible: false
+  });
+
+  const updatePosition = useCallback(() => {
+    if (!triggerRef.current) return;
+    const triggerRect = triggerRef.current.getBoundingClientRect();
+
+    if (triggerRect.width === 0 && triggerRect.height === 0) {
+      setCoords(prev => ({ ...prev, isVisible: false }));
+      return;
+    }
+
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+
+    if (
+      triggerRect.bottom < 0 ||
+      triggerRect.top > viewportHeight ||
+      triggerRect.right < 0 ||
+      triggerRect.left > viewportWidth
+    ) {
+      setCoords(prev => ({ ...prev, isVisible: false }));
+      return;
+    }
+
+    const popoverEl = popoverRef.current;
+    const popoverWidth = popoverEl ? popoverEl.offsetWidth : 256;
+    const popoverHeight = popoverEl ? popoverEl.offsetHeight : 160;
+
+    const offsetGap = 6;
+    const padding = 12;
+
+    const spaceBelow = viewportHeight - triggerRect.bottom;
+    const spaceAbove = triggerRect.top;
+
+    let placement: 'top' | 'bottom' = 'bottom';
+    let top = 0;
+
+    if (spaceBelow >= popoverHeight + offsetGap || spaceBelow >= spaceAbove) {
+      placement = 'bottom';
+      top = triggerRect.bottom + offsetGap;
+      if (top + popoverHeight > viewportHeight - padding) {
+        top = Math.max(padding, viewportHeight - popoverHeight - padding);
+      }
+    } else {
+      placement = 'top';
+      top = triggerRect.top - popoverHeight - offsetGap;
+      if (top < padding) {
+        top = padding;
+      }
+    }
+
+    let left = triggerRect.left + (triggerRect.width / 2) - (popoverWidth / 2);
+
+    if (left + popoverWidth > viewportWidth - padding) {
+      left = viewportWidth - popoverWidth - padding;
+    }
+
+    if (left < padding) {
+      left = padding;
+    }
+
+    setCoords({
+      top,
+      left,
+      placement,
+      isVisible: true
+    });
+  }, []);
+
+  const handleMouseEnter = () => {
+    if (hoverTimeoutRef.current) {
+      clearTimeout(hoverTimeoutRef.current);
+      hoverTimeoutRef.current = null;
+    }
+    onHover(true);
+  };
+
+  const handleMouseLeave = () => {
+    if (hoverTimeoutRef.current) {
+      clearTimeout(hoverTimeoutRef.current);
+    }
+    hoverTimeoutRef.current = setTimeout(() => {
+      onHover(false);
+    }, 150);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimeoutRef.current) {
+        clearTimeout(hoverTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setCoords(prev => ({ ...prev, isVisible: false }));
+      return;
+    }
+
+    updatePosition();
+
+    const rafId = requestAnimationFrame(() => {
+      updatePosition();
+    });
+
+    const handleScrollOrResize = () => {
+      updatePosition();
+    };
+
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    window.addEventListener('resize', handleScrollOrResize);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
+  }, [isOpen, updatePosition, breakdown]);
+
+  return (
+    <div className="inline-flex items-center">
+      <button
+        onClick={onAnalysisClick}
+        className="text-xs font-black text-emerald-600 hover:text-emerald-700 transition-colors cursor-pointer"
+        title="Ver análisis de costos"
+      >
+        ₡{total.toLocaleString()}
+      </button>
+      <div
+        ref={triggerRef}
+        className="inline-flex items-center"
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggle();
+        }}
+        title="Ver desglose de gastos"
+      >
+        <FiInfo className={`w-4 h-4 ml-1.5 cursor-pointer transition-colors ${isOpen ? 'text-emerald-600' : 'text-slate-400 hover:text-emerald-600'}`} />
+      </div>
+      {isOpen && coords.isVisible && typeof document !== 'undefined' && createPortal(
+        <div
+          ref={popoverRef}
+          style={{
+            position: 'fixed',
+            top: `${coords.top}px`,
+            left: `${coords.left}px`,
+            zIndex: 9999,
+          }}
+          onMouseEnter={handleMouseEnter}
+          onMouseLeave={handleMouseLeave}
+          onClick={(e) => e.stopPropagation()}
+          className="w-64 bg-white border border-slate-200/90 shadow-2xl text-[11px] p-3 rounded-xl pointer-events-auto transition-opacity duration-150 animate-in fade-in zoom-in-95 text-left"
+        >
+          <div className="font-black text-slate-800 mb-1 border-b border-slate-100 pb-1.5 uppercase tracking-wider flex items-center justify-between text-[10px]">
+            <span className="flex items-center gap-1.5 text-slate-800">
+              <FiInfo className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
+              Detalle de Gastos
+            </span>
+            <span className="text-[9px] font-bold text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">
+              {breakdown.length} {breakdown.length === 1 ? 'ítem' : 'ítems'}
+            </span>
+          </div>
+          <div className="max-h-52 overflow-y-auto space-y-1.5 py-1 pr-0.5 custom-scrollbar">
+            {breakdown.map((item, i) => (
+              <div key={i} className="flex justify-between items-start py-0.5 text-slate-700 text-[11px] gap-2">
+                <div className="flex flex-col min-w-0 flex-1 leading-tight">
+                  <span className="truncate font-semibold text-slate-800" title={item.label}>
+                    {item.label}
+                  </span>
+                  {item.sublabel && (
+                    <span className="text-[9px] font-medium text-slate-400 uppercase tracking-tight truncate" title={item.sublabel}>
+                      {item.sublabel}
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono font-bold text-slate-900 whitespace-nowrap pt-0.5">
+                  ₡{item.monto.toLocaleString()}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div className="border-t border-slate-200 mt-1.5 pt-1.5 flex justify-between items-center font-black text-slate-900">
+            <span className="text-slate-500 uppercase text-[10px]">TOTAL:</span>
+            <span className="font-mono text-emerald-600 font-bold">₡{total.toLocaleString()}</span>
+          </div>
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+});
+GastosCell.displayName = "GastosCell";
+
+interface GastosCellWrapperProps {
+  logId: string;
+  total: number;
+  breakdown: any[];
+  controller: PopoverController;
+  onAnalysisClick: () => void;
+}
+
+const GastosCellWrapper = React.memo(function GastosCellWrapper({
+  logId,
+  total,
+  breakdown,
+  controller,
+  onAnalysisClick
+}: GastosCellWrapperProps) {
+  const [isOpen, setIsOpen] = useState(
+    () => controller.stateRef.current.activeId === logId || controller.stateRef.current.hoveredId === logId
+  );
+
+  useEffect(() => {
+    const syncOpen = () => {
+      const nextOpen =
+        controller.stateRef.current.activeId === logId || controller.stateRef.current.hoveredId === logId;
+      setIsOpen((prev) => (prev === nextOpen ? prev : nextOpen));
+    };
+    controller.listenersRef.current.add(syncOpen);
+    syncOpen();
+    return () => {
+      controller.listenersRef.current.delete(syncOpen);
+    };
+  }, [logId, controller]);
+
+  const handleToggle = useCallback(() => {
+    controller.stateRef.current = {
+      ...controller.stateRef.current,
+      activeId: controller.stateRef.current.activeId === logId ? null : logId
+    };
+    controller.notify();
+  }, [controller, logId]);
+
+  const handleHover = useCallback((hover: boolean) => {
+    const nextHovered = hover ? logId : null;
+    if (controller.stateRef.current.hoveredId !== nextHovered) {
+      controller.stateRef.current = { ...controller.stateRef.current, hoveredId: nextHovered };
+      controller.notify();
+    }
+  }, [controller, logId]);
+
+  return (
+    <GastosCell
+      total={total}
+      breakdown={breakdown}
+      isOpen={isOpen}
+      onToggle={handleToggle}
+      onHover={handleHover}
+      onAnalysisClick={onAnalysisClick}
+    />
+  );
+});
+GastosCellWrapper.displayName = "GastosCellWrapper";
+
 // Component Entry Point
 export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActiveModule, selectedId, onClearSelectedId }) => {
   const { authReady } = useAuth();
@@ -243,15 +537,24 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
     }
   }, [logs, selectedId, setSelectedLog, setIsModalOpen]);
 
+  const lastServerFetchAtRef = useRef<number>(0);
+  const isFetchingFreshRef = useRef<boolean>(false);
+  const incompleteDocIdsRef = useRef<Set<string>>(new Set());
+
   // Carga rápida e inmediata directamente desde el servidor al ingresar o reenfocar el módulo
-  const fetchFreshServerLogs = useCallback(async () => {
+  const fetchFreshServerLogs = useCallback(async (force: boolean = false) => {
     if (!authReady || !currentUser) return;
+    const now = Date.now();
+    if (!force && now - lastServerFetchAtRef.current < 30000) return;
+    if (isFetchingFreshRef.current) return;
+
+    isFetchingFreshRef.current = true;
     try {
       const { getDocsFromServer } = await import('firebase/firestore');
       const qFresh = query(
         collection(db, "bitacora_vehiculos"),
         orderBy("fecha", "desc"),
-        limit(300)
+        limit(500)
       );
 
       const timeoutPromise = new Promise<any>((_, reject) =>
@@ -264,16 +567,18 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
       ]);
 
       if (freshSnap && !freshSnap.empty) {
+        lastServerFetchAtRef.current = Date.now();
         const freshLogs = freshSnap.docs
-          .map((doc) => ({ ...doc.data(), id: doc.id }) as VehicleLog)
-          .filter(log => !log.isDeleted);
+          .map((doc: any) => ({ ...doc.data(), id: doc.id }) as VehicleLog)
+          .filter((log: VehicleLog) => !log.isDeleted);
 
         await localDocStore.saveLocalDocsBatch("bitacora_vehiculos", freshLogs);
 
-        const serverDocIds = new Set(freshSnap.docs.map(d => d.id));
+        const serverDocIds = new Set<string>(freshSnap.docs.map((d: any) => d.id));
+        incompleteDocIdsRef.current.forEach(id => serverDocIds.add(id));
         await localDocStore.reconcileServerCollection("bitacora_vehiculos", serverDocIds);
 
-        freshLogs.forEach(log => {
+        freshLogs.forEach((log: VehicleLog) => {
           globalSearchEngine.upsertDocument(vehicleLogSearchPlugin.mapToSearchableItem(log));
         });
 
@@ -281,6 +586,8 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
       }
     } catch (err) {
       console.log("[VehicleLogs] Fast server pull bypassed or offline:", err);
+    } finally {
+      isFetchingFreshRef.current = false;
     }
   }, [authReady, currentUser]);
 
@@ -305,11 +612,11 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
     }
 
     // 1. FORZAR BÚSQUEDA DIRECTA Y RÁPIDA DESDE EL SERVIDOR AL INGRESAR O REENFOCAR
-    fetchFreshServerLogs();
+    fetchFreshServerLogs(true);
 
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
-        fetchFreshServerLogs();
+        fetchFreshServerLogs(false);
       }
     };
 
@@ -357,6 +664,7 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
         // Reconciliar colección local con la versión autoritativa completa del servidor
         if (!snapshot.metadata.fromCache) {
           const serverDocIds = new Set(snapshot.docs.map(d => d.id));
+          incompleteDocIdsRef.current.forEach(id => serverDocIds.add(id));
           await localDocStore.reconcileServerCollection("bitacora_vehiculos", serverDocIds);
         }
       },
@@ -367,19 +675,21 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
     );
 
     // ADICIÓN: Listener específico para bitácoras incompletas (activas)
+    // Nota: cuando una bitácora se completa sale de esta consulta (change.type === "removed"),
+    // pero NO debe eliminarse de localDocStore porque sigue existiendo en la colección principal.
     const qIncomplete = query(
       collection(db, "bitacora_vehiculos"),
       where("kmLlegada", "==", null),
       limit(20)
     );
     const unsubscribeIncomplete = onSnapshot(qIncomplete, async (snap) => {
-      for (const change of snap.docChanges()) {
-        if (change.type === "removed") {
-          await localDocStore.removeLocalDoc("bitacora_vehiculos", change.doc.id);
-        }
+      incompleteDocIdsRef.current = new Set(snap.docs.map(d => d.id));
+      const activeData = snap.docs
+        .map(d => ({ ...d.data(), id: d.id }) as VehicleLog)
+        .filter(log => !log.isDeleted);
+      if (activeData.length > 0) {
+        await localDocStore.saveLocalDocsBatch("bitacora_vehiculos", activeData);
       }
-      const activeData = snap.docs.map(d => ({ ...d.data(), id: d.id }) as VehicleLog);
-      await localDocStore.saveLocalDocsBatch("bitacora_vehiculos", activeData);
     });
 
     // Fetch expenses for the logs
@@ -646,13 +956,13 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
     });
   }, [filteredLogs, sortField, sortDirection, expenses, getLogTotalExpenses]);
 
-  const getRowClassName = (log: VehicleLog) => {
+  const getRowClassName = useCallback((log: VehicleLog) => {
     const isIncomplete = !log.horaLlegada || !log.kmLlegada;
     if (isIncomplete) {
       return "border-l-[5px] border-l-[#FFA500] bg-orange-50/20 animate-pulso-naranja ring-1 ring-inset ring-orange-500/20";
     }
     return "";
-  };
+  }, []);
 
   const handleDelete = useCallback(
     async (log: VehicleLog) => {
@@ -707,251 +1017,32 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
 
 
 
-const GastosCell = ({
-  total,
-  breakdown,
-  isOpen,
-  onToggle,
-  onHover,
-  onAnalysisClick
-}: {
-  total: number;
-  breakdown: any[];
-  isOpen: boolean;
-  onToggle: () => void;
-  onHover: (hover: boolean) => void;
-  onAnalysisClick: () => void;
-}) => {
-  const triggerRef = useRef<HTMLDivElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
-  const hoverTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-
-  const [coords, setCoords] = useState<{
-    top: number;
-    left: number;
-    placement: 'top' | 'bottom';
-    isVisible: boolean;
-  }>({
-    top: 0,
-    left: 0,
-    placement: 'bottom',
-    isVisible: false
+  const popoverStateRef = useRef<{ activeId: string | null; hoveredId: string | null }>({
+    activeId: null,
+    hoveredId: null
   });
+  const popoverListenersRef = useRef<Set<() => void>>(new Set());
 
-  const updatePosition = useCallback(() => {
-    if (!triggerRef.current) return;
-    const triggerRect = triggerRef.current.getBoundingClientRect();
-
-    // Check if trigger is detached or hidden (0 size)
-    if (triggerRect.width === 0 && triggerRect.height === 0) {
-      setCoords(prev => ({ ...prev, isVisible: false }));
-      return;
-    }
-
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-
-    // Check if trigger is scrolled completely out of the viewport
-    if (
-      triggerRect.bottom < 0 ||
-      triggerRect.top > viewportHeight ||
-      triggerRect.right < 0 ||
-      triggerRect.left > viewportWidth
-    ) {
-      setCoords(prev => ({ ...prev, isVisible: false }));
-      return;
-    }
-
-    const popoverEl = popoverRef.current;
-    const popoverWidth = popoverEl ? popoverEl.offsetWidth : 256;
-    const popoverHeight = popoverEl ? popoverEl.offsetHeight : 160;
-
-    const offsetGap = 6;
-    const padding = 12;
-
-    const spaceBelow = viewportHeight - triggerRect.bottom;
-    const spaceAbove = triggerRect.top;
-
-    let placement: 'top' | 'bottom' = 'bottom';
-    let top = 0;
-
-    // Smart vertical positioning:
-    // If sufficient space below or more space below than above, show below. Otherwise show above.
-    if (spaceBelow >= popoverHeight + offsetGap || spaceBelow >= spaceAbove) {
-      placement = 'bottom';
-      top = triggerRect.bottom + offsetGap;
-      // If bottom edge would overflow the screen, clamp it
-      if (top + popoverHeight > viewportHeight - padding) {
-        top = Math.max(padding, viewportHeight - popoverHeight - padding);
-      }
-    } else {
-      placement = 'top';
-      top = triggerRect.top - popoverHeight - offsetGap;
-      // If top edge would overflow the top screen, clamp it
-      if (top < padding) {
-        top = padding;
-      }
-    }
-
-    // Smart horizontal positioning:
-    // Center aligned with the icon
-    let left = triggerRect.left + (triggerRect.width / 2) - (popoverWidth / 2);
-
-    // If near or overflowing right edge, shift left
-    if (left + popoverWidth > viewportWidth - padding) {
-      left = viewportWidth - popoverWidth - padding;
-    }
-
-    // If near or overflowing left edge, shift right
-    if (left < padding) {
-      left = padding;
-    }
-
-    setCoords({
-      top,
-      left,
-      placement,
-      isVisible: true
-    });
+  const notifyPopoverListeners = useCallback(() => {
+    popoverListenersRef.current.forEach((listener) => listener());
   }, []);
 
-  const handleMouseEnter = () => {
-    if (hoverTimeoutRef.current) {
-      clearTimeout(hoverTimeoutRef.current);
-      hoverTimeoutRef.current = null;
-    }
-    onHover(true);
-  };
-
-  const handleMouseLeave = () => {
-    if (hoverTimeoutRef.current) {
-      clearTimeout(hoverTimeoutRef.current);
-    }
-    hoverTimeoutRef.current = setTimeout(() => {
-      onHover(false);
-    }, 150);
-  };
-
-  useEffect(() => {
-    return () => {
-      if (hoverTimeoutRef.current) {
-        clearTimeout(hoverTimeoutRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isOpen) {
-      setCoords(prev => ({ ...prev, isVisible: false }));
-      return;
-    }
-
-    updatePosition();
-
-    const rafId = requestAnimationFrame(() => {
-      updatePosition();
-    });
-
-    const handleScrollOrResize = () => {
-      updatePosition();
-    };
-
-    window.addEventListener('scroll', handleScrollOrResize, true);
-    window.addEventListener('resize', handleScrollOrResize);
-
-    return () => {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener('scroll', handleScrollOrResize, true);
-      window.removeEventListener('resize', handleScrollOrResize);
-    };
-  }, [isOpen, updatePosition, breakdown]);
-
-  return (
-    <div className="inline-flex items-center">
-      <button
-        onClick={onAnalysisClick}
-        className="text-xs font-black text-emerald-600 hover:text-emerald-700 transition-colors cursor-pointer"
-        title="Ver análisis de costos"
-      >
-        ₡{total.toLocaleString()}
-      </button>
-      <div
-        ref={triggerRef}
-        className="inline-flex items-center"
-        onMouseEnter={handleMouseEnter}
-        onMouseLeave={handleMouseLeave}
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggle();
-        }}
-        title="Ver desglose de gastos"
-      >
-        <FiInfo className={`w-4 h-4 ml-1.5 cursor-pointer transition-colors ${isOpen ? 'text-emerald-600' : 'text-slate-400 hover:text-emerald-600'}`} />
-      </div>
-      {isOpen && coords.isVisible && typeof document !== 'undefined' && createPortal(
-        <div
-          ref={popoverRef}
-          style={{
-            position: 'fixed',
-            top: `${coords.top}px`,
-            left: `${coords.left}px`,
-            zIndex: 9999,
-          }}
-          onMouseEnter={handleMouseEnter}
-          onMouseLeave={handleMouseLeave}
-          onClick={(e) => e.stopPropagation()}
-          className="w-64 bg-white border border-slate-200/90 shadow-2xl text-[11px] p-3 rounded-xl pointer-events-auto transition-opacity duration-150 animate-in fade-in zoom-in-95 text-left"
-        >
-          <div className="font-black text-slate-800 mb-1 border-b border-slate-100 pb-1.5 uppercase tracking-wider flex items-center justify-between text-[10px]">
-            <span className="flex items-center gap-1.5 text-slate-800">
-              <FiInfo className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
-              Detalle de Gastos
-            </span>
-            <span className="text-[9px] font-bold text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">
-              {breakdown.length} {breakdown.length === 1 ? 'ítem' : 'ítems'}
-            </span>
-          </div>
-          <div className="max-h-52 overflow-y-auto space-y-1.5 py-1 pr-0.5 custom-scrollbar">
-            {breakdown.map((item, i) => (
-              <div key={i} className="flex justify-between items-start py-0.5 text-slate-700 text-[11px] gap-2">
-                <div className="flex flex-col min-w-0 flex-1 leading-tight">
-                  <span className="truncate font-semibold text-slate-800" title={item.label}>
-                    {item.label}
-                  </span>
-                  {item.sublabel && (
-                    <span className="text-[9px] font-medium text-slate-400 uppercase tracking-tight truncate" title={item.sublabel}>
-                      {item.sublabel}
-                    </span>
-                  )}
-                </div>
-                <span className="font-mono font-bold text-slate-900 whitespace-nowrap pt-0.5">
-                  ₡{item.monto.toLocaleString()}
-                </span>
-              </div>
-            ))}
-          </div>
-          <div className="border-t border-slate-200 mt-1.5 pt-1.5 flex justify-between items-center font-black text-slate-900">
-            <span className="text-slate-500 uppercase text-[10px]">TOTAL:</span>
-            <span className="font-mono text-emerald-600 font-bold">₡{total.toLocaleString()}</span>
-          </div>
-        </div>,
-        document.body
-      )}
-    </div>
-  );
-};
-
-  const [activePopoverId, setActivePopoverId] = useState<string | null>(null);
-  const [hoveredPopoverId, setHoveredPopoverId] = useState<string | null>(null);
+  const popoverController = useMemo<PopoverController>(() => ({
+    stateRef: popoverStateRef,
+    listenersRef: popoverListenersRef,
+    notify: notifyPopoverListeners
+  }), [notifyPopoverListeners]);
 
   useEffect(() => {
     const handleClickOutside = () => {
-      setActivePopoverId(null);
-      setHoveredPopoverId(null);
+      if (popoverStateRef.current.activeId !== null || popoverStateRef.current.hoveredId !== null) {
+        popoverStateRef.current = { activeId: null, hoveredId: null };
+        notifyPopoverListeners();
+      }
     };
     document.addEventListener("click", handleClickOutside);
     return () => document.removeEventListener("click", handleClickOutside);
-  }, []);
+  }, [notifyPopoverListeners]);
 
   const columns = useMemo<TableColumn<VehicleLog>[]>(() => {
     return [
@@ -1102,12 +1193,11 @@ const GastosCell = ({
           if (breakdown.length === 0) return <span className="text-slate-300 text-[10px] font-bold uppercase">---</span>;
           
           return (
-            <GastosCell
+            <GastosCellWrapper
+              logId={l.id}
               total={total}
               breakdown={breakdown}
-              isOpen={activePopoverId === l.id || hoveredPopoverId === l.id}
-              onToggle={() => setActivePopoverId(activePopoverId === l.id ? null : l.id)}
-              onHover={(hover) => setHoveredPopoverId(hover ? l.id : null)}
+              controller={popoverController}
               onAnalysisClick={() => {
                 const unidad = l.unidad || extraerUnidad(l.unidadId);
                 onSetActiveModule?.({ module: 'analisis_costos', selectedId: unidad });
@@ -1140,7 +1230,7 @@ const GastosCell = ({
         ),
       },
     ];
-  }, [handleDelete, setSelectedLog, setIsModalOpen, currentUser, expenses, onSetActiveModule, activePopoverId, hoveredPopoverId]);
+  }, [handleDelete, currentUser, expenses, onSetActiveModule, sortField, sortDirection, popoverController]);
 
   const getPeriodText = () => {
     if (filterYear === 0) return "Historico_Completo";

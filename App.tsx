@@ -494,6 +494,9 @@ function App() {
 
   const isAuthLoading = context?.isAuthLoading;
   const isAuthResolving = context?.isAuthResolving;
+  const profileStatus = context?.profileStatus || 'unauthenticated';
+  const profileError = context?.profileError || null;
+  const retryProfileSync = context?.retryProfileSync;
   const isLoggedIn = context?.isLoggedIn;
   const login = context?.login;
   const loginError = context?.loginError;
@@ -501,20 +504,21 @@ function App() {
   const currentUser = context?.currentUser;
   const logout = context?.logout;
   const authReady = context?.authReady || false;
+  const isValidatedSession = authReady && profileStatus === 'validated_active' && !!isLoggedIn && !!currentUser && !!currentUser.active;
 
-  // Hooks globales — solo se activan cuando auth está confirmada
-  usePendingUploadsRecovery(authReady ? (currentUser || null) : null);
-  useModulePreloader(authReady && !!currentUser);
+  // Hooks globales — solo se activan cuando auth y perfil están validados
+  usePendingUploadsRecovery(isValidatedSession ? currentUser : null);
+  useModulePreloader(isValidatedSession);
   useInitialSync({
-    userId: authReady ? (currentUser?.id || null) : null,
-    userName: authReady ? (currentUser?.name || null) : null,
-    currentUser: authReady ? (currentUser || null) : null
+    userId: isValidatedSession ? currentUser.id : null,
+    userName: isValidatedSession ? (currentUser.name || null) : null,
+    currentUser: isValidatedSession ? currentUser : null
   });
-  useOfflineQueueProcessor(authReady && !!currentUser);
+  useOfflineQueueProcessor(isValidatedSession);
 
   useEffect(() => {
-    syncEngine.setAuthStatus(authReady, authReady ? (currentUser || null) : null);
-    if (authReady && currentUser) {
+    syncEngine.setAuthStatus(isValidatedSession, isValidatedSession ? currentUser : null);
+    if (isValidatedSession) {
       import('firebase/auth').then(({ getAuth }) => {
         const u = getAuth().currentUser;
         if (u) {
@@ -524,17 +528,18 @@ function App() {
         }
       });
     }
-  }, [authReady, currentUser]);
+  }, [isValidatedSession, currentUser]);
 
   useEffect(() => {
-    if (isLoggedIn && currentUser?.uid) {
+    const userUid = currentUser?.uid;
+    if (isLoggedIn && userUid) {
       let handle: number;
       if ('requestIdleCallback' in window) {
         handle = (window as any).requestIdleCallback(() => {
           if (typeof Notification === 'undefined') {
-            subscribeUserToPush(currentUser.uid);
+            subscribeUserToPush(userUid);
           } else if (Notification.permission === 'granted') {
-            subscribeUserToPush(currentUser.uid);
+            subscribeUserToPush(userUid);
           } else if (Notification.permission === 'default') {
             requestNotificationPermission();
           }
@@ -542,9 +547,9 @@ function App() {
       } else {
         handle = window.setTimeout(() => {
           if (typeof Notification === 'undefined') {
-            subscribeUserToPush(currentUser.uid);
+            subscribeUserToPush(userUid);
           } else if (Notification.permission === 'granted') {
-            subscribeUserToPush(currentUser.uid);
+            subscribeUserToPush(userUid);
           } else {
             requestNotificationPermission();
           }
@@ -900,9 +905,17 @@ function App() {
     setIsLoggingIn(true);
     await trackEvent('login_attempt', { email: loginEmail });
     try {
-      await login!(loginEmail, loginPassword);
-      await trackEvent('login_success', { email: loginEmail });
-      setActiveModule('home');
+      const result = await login!(loginEmail, loginPassword);
+      if (result.success) {
+        await trackEvent('login_success', { email: loginEmail });
+        setActiveModule('home');
+      } else {
+        await trackEvent('login_failed', {
+          email: loginEmail,
+          error: result.error || 'Authentication or profile check failed',
+          code: result.code || 'unknown'
+        });
+      }
     } catch (error) {
       await trackEvent('login_failed', { email: loginEmail, error: error instanceof Error ? error.message : 'Unknown' });
       console.error("Login failed", error);
@@ -915,6 +928,7 @@ function App() {
     if (logout) {
       setLoginEmail('');
       setLoginPassword('');
+      setLoginError?.(null);
       setActiveModule('home');
       await logout();
     }
@@ -929,7 +943,7 @@ function App() {
   };
 
   // ── FASE 1: Carga inicial del sistema ──
-  if (isAuthLoading && !isLoggedIn) {
+  if (isAuthLoading) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50">
         <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mb-4"></div>
@@ -938,19 +952,53 @@ function App() {
     );
   }
 
-  // ── FASE 2: Período de gracia — Firebase restaurando sesión desde IndexedDB ──
-  if (isAuthResolving && !authReady) {
+  // ── FASE 2: Sesión de Firebase Auth autenticada — recuperando y validando perfil real ──
+  if (isAuthResolving || profileStatus === 'resolving') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50">
         <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mb-4"></div>
-        <p className="text-slate-500 font-bold animate-pulse">Restaurando sesión...</p>
+        <p className="text-slate-500 font-bold animate-pulse">Verificando sesión y perfil...</p>
       </div>
     );
   }
 
-  // ── FASE 3: Sin sesión activa — mostrar login ──
-  if (!isLoggedIn) {
-    if (view === 'public') {
+  // ── FASE 2.5: Error temporal de conexión recuperando perfil (mantiene Auth activo sin expulsión) ──
+  if (profileStatus === 'transient_error') {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4">
+        <div className="bg-white w-full max-w-[380px] rounded-[32px] shadow-2xl overflow-hidden p-8 text-center space-y-5">
+          <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4">
+            <h2 className="text-sm font-black text-amber-900 uppercase tracking-tight mb-1">
+              Verificación de perfil en espera
+            </h2>
+            <p className="text-xs text-amber-800 font-semibold leading-relaxed">
+              {profileError || 'Tu sesión está autenticada, pero no se pudo conectar con el servidor para verificar tu perfil.'}
+            </p>
+          </div>
+          <div className="space-y-2.5">
+            <ActionButton
+              type="button"
+              label="Reintentar verificación"
+              onClick={() => retryProfileSync?.()}
+              fullWidth={true}
+            />
+            <ActionButton
+              type="button"
+              variant="secondary"
+              label="Cerrar sesión"
+              onClick={handleLogout}
+              fullWidth={true}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ── FASE 3: Sin sesión validada — mostrar login o sitio público ──
+  if (!isLoggedIn || profileStatus !== 'validated_active' || !authReady || !currentUser || !currentUser.active) {
+    const hasRejectionMessage = !!loginError || profileStatus === 'disabled' || profileStatus === 'not_found';
+    if (view === 'public' && !hasRejectionMessage) {
       return <PublicWebsite onEnterPortal={() => setView('login')} />;
     }
     return (
@@ -958,7 +1006,10 @@ function App() {
         <div className="bg-white w-full max-w-[360px] rounded-[32px] shadow-2xl overflow-hidden relative">
           <IconButton
             icon={<FiArrowLeft className="text-xs" />}
-            onClick={() => setView('public')}
+            onClick={() => {
+              setLoginError?.(null);
+              setView('public');
+            }}
             className="absolute top-4 left-4 z-10"
           />
           <div className="bg-blue-900 pt-10 pb-8 px-6 text-center text-white flex flex-col items-center">
@@ -1260,9 +1311,9 @@ function App() {
             );
           })()}
 
-          {/* ── MÓDULOS: solo se montan cuando authReady=true ── */}
+          {/* ── MÓDULOS: solo se montan cuando authReady=true y perfil validado ── */}
           <main className="flex-1 overflow-y-auto relative bg-slate-50 px-2 py-6 md:px-5 custom-scrollbar">
-            {!authReady ? (
+            {!authReady || profileStatus !== 'validated_active' ? (
               <div className="flex h-full items-center justify-center">
                 <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600 mb-4"></div>
                 <p className="text-slate-500 font-bold animate-pulse ml-3">Cargando módulos...</p>

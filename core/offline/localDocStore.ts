@@ -1,22 +1,56 @@
 import { localDB } from './localDB';
 
+function normalizeValue(value: any, seen: WeakSet<object>): any {
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    if (seen.has(value)) {
+        return '[Circular]';
+    }
+    if (typeof value.toMillis === 'function') {
+        try {
+            return `__ts:${value.toMillis()}`;
+        } catch {
+            return String(value);
+        }
+    }
+    if (
+        Object.prototype.hasOwnProperty.call(value, 'seconds') &&
+        Object.prototype.hasOwnProperty.call(value, 'nanoseconds') &&
+        Object.keys(value).length === 2
+    ) {
+        return `__ts:${Number(value.seconds) * 1000 + Math.floor(Number(value.nanoseconds) / 1e6)}`;
+    }
+    if (value instanceof Date) {
+        return value.toISOString();
+    }
+    const name = value.constructor?.name;
+    if (name && (name === 'Y2' || name === 'Ka' || name === 'DocumentReference' || name === 'CollectionReference' || name === 'DocumentSnapshot')) {
+        return '[FirestoreRef]';
+    }
+
+    seen.add(value);
+    if (Array.isArray(value)) {
+        return value.map(item => normalizeValue(item, seen));
+    }
+
+    const sorted: Record<string, any> = {};
+    const keys = Object.keys(value).sort();
+    for (const k of keys) {
+        if (k === 'revision' || k === 'isDirty' || k === 'docId' || k === 'id') continue;
+        const v = value[k];
+        if (v !== undefined) {
+            sorted[k] = normalizeValue(v, seen);
+        }
+    }
+    return sorted;
+}
+
 function safeStringify(obj: any): string {
-    const seen = new WeakSet();
+    const seen = new WeakSet<object>();
     try {
-        return JSON.stringify(obj, (key, value) => {
-            if (typeof value === 'object' && value !== null) {
-                if (seen.has(value)) {
-                    return '[Circular]';
-                }
-                seen.add(value);
-                const name = value.constructor?.name;
-                if (name && (name === 'Y2' || name === 'Ka' || name === 'DocumentReference' || name === 'CollectionReference' || name === 'DocumentSnapshot')) {
-                    return '[FirestoreRef]';
-                }
-            }
-            return value;
-        });
-    } catch (e) {
+        return JSON.stringify(normalizeValue(obj, seen));
+    } catch {
         return String(Math.random());
     }
 }
@@ -34,7 +68,7 @@ type Listener = () => void;
 const listeners = new Map<string, Set<Listener>>();
 const batchTimeout = new Map<string, any>();
 
-const DB_TIMEOUT_MS = 1200;
+const DB_TIMEOUT_MS = 2500;
 
 async function withDbTimeout<T>(promise: Promise<T>, fallback: T, timeoutMs: number = DB_TIMEOUT_MS): Promise<T> {
     let timer: any = null;
@@ -71,7 +105,7 @@ export const localDocStore = {
         }, 50));
     },
 
-    async saveLocalDoc(collection: string, docId: string, data: any, isDirty: boolean = false, incrementRevision: boolean = true): Promise<void> {
+    async saveLocalDoc(collection: string, docId: string, data: any, isDirty: boolean = false, _incrementRevision: boolean = true): Promise<void> {
         return withDbTimeout((async () => {
             // Prevenir la resurrección de documentos eliminados (Lápida activa)
             if (!isDirty) {
@@ -87,11 +121,7 @@ export const localDocStore = {
             // Optimización: Evitar escrituras redundantes si la data no ha cambiado
             const existing = await localDB.getDoc(collection, docId);
             if (existing) {
-                const { revision: _, isDirty: __, docId: ___, ...existingPayload } = existing;
-                const { id: i, ...newPayload } = data;
-                
-                // Comparación simple por stringify para detectar cambios en el payload
-                if (safeStringify(existingPayload) === safeStringify(newPayload) && existing.isDirty === isDirty) {
+                if (safeStringify(existing) === safeStringify(data) && existing.isDirty === isDirty) {
                     return;
                 }
             }
@@ -108,30 +138,25 @@ export const localDocStore = {
             const localItems = await localDB.getCollection(collection);
             const localMap = new Map(localItems.map(item => [item.docId, item]));
             
-            const writePromises = [];
+            const writePromises: Promise<void>[] = [];
             let hasChanges = false;
 
             for (const doc of docs) {
                 const docId = doc.docId || doc.id;
-                
-                // Si el documento viene explícitamente desde el servidor como documento válido,
-                // aseguramos que cualquier tombstone espurio sea limpiado
-                await localDB.clearTombstone(collection, docId);
-
                 const existing = localMap.get(docId);
                 
                 let needsUpdate = true;
                 if (existing) {
-                    const { revision: _, isDirty: __, docId: ___, ...existingPayload } = existing;
-                    const { id: i, ...newPayload } = doc;
-                    
-                    if (safeStringify(existingPayload) === safeStringify(newPayload) && !existing.isDirty) {
+                    if (safeStringify(existing) === safeStringify(doc) && !existing.isDirty) {
                         needsUpdate = false;
                     }
                 }
 
                 if (needsUpdate) {
-                    writePromises.push(localDB.saveDoc(collection, docId, doc, false));
+                    // Limpiar tombstone solo cuando realmente el documento es nuevo o cambió
+                    writePromises.push(
+                        localDB.clearTombstone(collection, docId).then(() => localDB.saveDoc(collection, docId, doc, false))
+                    );
                     hasChanges = true;
                 }
             }
@@ -140,7 +165,7 @@ export const localDocStore = {
                 await Promise.all(writePromises);
                 this.notify(collection);
             }
-        })(), undefined);
+        })(), undefined, 4000);
     },
 
     async clearCollectionTombstones(collection: string): Promise<void> {
@@ -175,7 +200,7 @@ export const localDocStore = {
         })(), false);
     },
 
-    async getLocalCollection(collection: string): Promise<LocalDocument[]> {
+    async getLocalCollectionIfReady(collection: string): Promise<LocalDocument[] | null> {
         return withDbTimeout((async () => {
             const docs = await localDB.getCollection(collection);
             return docs.map(doc => ({
@@ -186,7 +211,12 @@ export const localDocStore = {
                 updatedAt: Date.now(),
                 localRevision: doc.revision || 1
             }));
-        })(), []);
+        })(), null);
+    },
+
+    async getLocalCollection(collection: string): Promise<LocalDocument[]> {
+        const docs = await this.getLocalCollectionIfReady(collection);
+        return docs ?? [];
     },
 
     async getLocalDocs(collection: string): Promise<LocalDocument[]> {

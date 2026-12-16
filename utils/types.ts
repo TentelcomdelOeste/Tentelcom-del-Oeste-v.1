@@ -98,6 +98,7 @@ export interface PayrollEntry {
 // Nuevas interfaces para Control de Acceso
 export interface User {
   id: string;
+  uid?: string;
   email: string;
   name?: string;
   role: 'admin' | 'empleado' | 'supervisor';
