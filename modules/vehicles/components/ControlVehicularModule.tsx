@@ -24,6 +24,8 @@ import {
   saveVehicleMaintenance,
   deleteVehicleMaintenance,
   calculateControlAlerts,
+  getLatestDocumentIds,
+  getLatestMaintenanceIds,
   formatUnitLabel
 } from '../controlVehicularService';
 import { VehicleDocumentModal } from './VehicleDocumentModal';
@@ -38,7 +40,8 @@ import {
   FiAlertTriangle,
   FiClock,
   FiPaperclip,
-  FiDownload
+  FiDownload,
+  FiEdit2
 } from 'react-icons/fi';
 
 interface ControlVehicularModuleProps {
@@ -121,7 +124,17 @@ export const ControlVehicularModule: React.FC<ControlVehicularModuleProps> = ({
     };
   }, []);
 
-  // 3. Calcular Alertas Activas
+  // 3. Calcular Alertas Activas e identificar últimos registros por unidad y tipo
+  const latestDocIds = useMemo(
+    () => getLatestDocumentIds(vehicles, documents),
+    [vehicles, documents]
+  );
+
+  const latestMaintIds = useMemo(
+    () => getLatestMaintenanceIds(vehicles, maintenances),
+    [vehicles, maintenances]
+  );
+
   const allAlerts = useMemo(() => {
     return calculateControlAlerts(vehicles, documents, maintenances, latestKmsMap);
   }, [vehicles, documents, maintenances, latestKmsMap]);
@@ -360,6 +373,19 @@ export const ControlVehicularModule: React.FC<ControlVehicularModuleProps> = ({
       render: (d) => {
         if (!d.fechaVencimiento) return <span className="text-slate-400 text-xs">---</span>;
         const [y, m, day] = d.fechaVencimiento.split('-').map(Number);
+        const isLatest = latestDocIds.has(d.id);
+
+        if (!isLatest) {
+          return (
+            <span
+              title="Reemplazado por un documento más reciente de este mismo tipo"
+              className="px-2 py-0.5 text-[10px] rounded-full border bg-slate-100 text-slate-600 border-slate-200 font-semibold inline-block whitespace-nowrap"
+            >
+              {day}/{m}/{y} (Histórico)
+            </span>
+          );
+        }
+
         const target = new Date(y, m - 1, day);
         target.setHours(0, 0, 0, 0);
         const today = new Date();
@@ -472,12 +498,25 @@ export const ControlVehicularModule: React.FC<ControlVehicularModuleProps> = ({
       width: '16%',
       align: 'center',
       render: (m) => {
+        const proximo = m.proximoKilometraje || 0;
+        const isLatest = latestMaintIds.has(m.id);
+
+        if (!isLatest) {
+          return (
+            <span
+              title="Reemplazado por un registro más reciente de este mismo mantenimiento"
+              className="px-2 py-0.5 text-[10px] rounded-full border bg-slate-100 text-slate-600 border-slate-200 font-semibold inline-block whitespace-nowrap"
+            >
+              {proximo.toLocaleString()} km (Histórico)
+            </span>
+          );
+        }
+
         const currentKm = Math.max(
           latestKmsMap[m.vehiculoId] || 0,
           latestKmsMap[m.unidad] || 0,
           m.kilometrajeActual || 0
         );
-        const proximo = m.proximoKilometraje || 0;
         const restan = proximo - currentKm;
         const threshold = m.kilometrajeAlerta ?? 1000;
 
@@ -737,23 +776,32 @@ export const ControlVehicularModule: React.FC<ControlVehicularModuleProps> = ({
                 {/* Lista de Tarjetas para Móvil */}
                 <div className="block md:hidden space-y-3">
                   {filteredDocuments.map((d) => {
+                    const isLatest = latestDocIds.has(d.id);
                     let badgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
                     let label = 'VIGENTE';
                     if (d.fechaVencimiento) {
                       const [y, m, day] = d.fechaVencimiento.split('-').map(Number);
-                      const target = new Date(y, m - 1, day);
-                      target.setHours(0, 0, 0, 0);
-                      const today = new Date();
-                      today.setHours(0, 0, 0, 0);
-                      const restan = Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-                      label = `${day}/${m}/${y} (${restan}d)`;
-                      if (restan <= 0) {
-                        badgeClass = 'bg-red-50 text-red-700 border-red-200 font-black';
-                        label = `${day}/${m}/${y} (VENCIDO)`;
-                      } else if (restan <= (d.diasAnticipacionAlerta ?? 30)) {
-                        badgeClass = 'bg-amber-50 text-amber-700 border-amber-200 font-bold';
-                        label = `${day}/${m}/${y} (${restan}d restan)`;
+                      if (!isLatest) {
+                        badgeClass = 'bg-slate-100 text-slate-600 border-slate-200 font-semibold';
+                        label = `${day}/${m}/${y} (Histórico)`;
+                      } else {
+                        const target = new Date(y, m - 1, day);
+                        target.setHours(0, 0, 0, 0);
+                        const today = new Date();
+                        today.setHours(0, 0, 0, 0);
+                        const restan = Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+                        label = `${day}/${m}/${y} (${restan}d)`;
+                        if (restan <= 0) {
+                          badgeClass = 'bg-red-50 text-red-700 border-red-200 font-black';
+                          label = `${day}/${m}/${y} (VENCIDO)`;
+                        } else if (restan <= (d.diasAnticipacionAlerta ?? 30)) {
+                          badgeClass = 'bg-amber-50 text-amber-700 border-amber-200 font-bold';
+                          label = `${day}/${m}/${y} (${restan}d restan)`;
+                        }
                       }
+                    } else if (!isLatest) {
+                      badgeClass = 'bg-slate-100 text-slate-600 border-slate-200 font-semibold';
+                      label = 'Histórico';
                     }
 
                     return (
@@ -831,6 +879,7 @@ export const ControlVehicularModule: React.FC<ControlVehicularModuleProps> = ({
                 {/* Lista de Tarjetas para Móvil */}
                 <div className="block md:hidden space-y-3">
                   {filteredMaintenances.map((m) => {
+                    const isLatest = latestMaintIds.has(m.id);
                     const currentKm = Math.max(
                       latestKmsMap[m.vehiculoId] || 0,
                       latestKmsMap[m.unidad] || 0,
@@ -839,7 +888,10 @@ export const ControlVehicularModule: React.FC<ControlVehicularModuleProps> = ({
                     const restanKm = (m.proximoKilometraje || 0) - currentKm;
                     let badgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
                     let label = `${m.proximoKilometraje?.toLocaleString()} km (${restanKm.toLocaleString()} km restan)`;
-                    if (restanKm <= 0) {
+                    if (!isLatest) {
+                      badgeClass = 'bg-slate-100 text-slate-600 border-slate-200 font-semibold';
+                      label = `${m.proximoKilometraje?.toLocaleString()} km (Histórico)`;
+                    } else if (restanKm <= 0) {
                       badgeClass = 'bg-red-50 text-red-700 border-red-200 font-black';
                       label = `${m.proximoKilometraje?.toLocaleString()} km (ALERTA SOBREPASADO)`;
                     } else if (restanKm <= (m.kilometrajeAlerta ?? 1000)) {

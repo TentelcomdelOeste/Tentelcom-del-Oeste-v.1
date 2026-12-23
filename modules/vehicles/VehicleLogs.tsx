@@ -420,11 +420,20 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
 
   const controlAlerts = useMemo(() => {
     const latestKmMap: Record<string, number> = {};
-    localDocuments.forEach((doc: any) => {
-      const maxKm = Math.max(doc.kmLlegada || 0, doc.kmSalida || 0, doc.kmActual || 0);
+    localDocuments.forEach((entry: any) => {
+      const log = entry?.data || entry;
+      if (!log || log.isDeleted) return;
+      const maxKm = Math.max(
+        Number(log.kmLlegada) || 0,
+        Number(log.kmSalida) || 0,
+        Number(log.kmActual) || 0
+      );
       if (maxKm > 0) {
-        if (doc.unidadId) latestKmMap[doc.unidadId] = Math.max(latestKmMap[doc.unidadId] || 0, maxKm);
-        if (doc.unidad) latestKmMap[doc.unidad] = Math.max(latestKmMap[doc.unidad] || 0, maxKm);
+        if (log.unidadId) latestKmMap[log.unidadId] = Math.max(latestKmMap[log.unidadId] || 0, maxKm);
+        if (log.unidad) latestKmMap[log.unidad] = Math.max(latestKmMap[log.unidad] || 0, maxKm);
+        if (log.unidadName) latestKmMap[log.unidadName] = Math.max(latestKmMap[log.unidadName] || 0, maxKm);
+        const unitCode = extraerUnidad(log.unidad || log.unidadName || log.unidadId);
+        if (unitCode) latestKmMap[unitCode] = Math.max(latestKmMap[unitCode] || 0, maxKm);
       }
     });
     return calculateControlAlerts(catalogVehicles, controlDocs, controlMaints, latestKmMap);
@@ -1431,7 +1440,6 @@ export const VehicleLogs: React.FC<VehicleLogsProps> = ({ currentUser, onSetActi
                         key={log.id}
                         log={log}
                         expenses={expenses.filter(e => e.bitacoraId === log.id)}
-                        controlAlerts={controlAlerts}
                         onEdit={() => {
                           setSelectedLog(log);
                           setIsModalOpen(true);

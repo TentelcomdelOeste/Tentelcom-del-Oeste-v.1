@@ -558,6 +558,77 @@ export async function deleteVehicleMaintenance(id: string, currentUser?: User): 
   }
 }
 
+const normalizeControlUnitKey = (
+  vehicles: Vehicle[],
+  record: { vehiculoId?: string; unidad?: string }
+): string => {
+  const matchedVeh = vehicles.find(
+    (v) => v.id === record.vehiculoId || v.alias === record.unidad || v.id === record.unidad
+  );
+  const raw = (matchedVeh?.alias || record.unidad || record.vehiculoId || '').trim();
+  return raw.split(' - ')[0].split(' — ')[0].trim().toUpperCase();
+};
+
+const compareLatestDocument = (a: VehicleDocument, b: VehicleDocument): number => {
+  const expDiff = (a.fechaVencimiento || '').localeCompare(b.fechaVencimiento || '');
+  if (expDiff !== 0) return expDiff;
+  const issueDiff = (a.fechaEmision || '').localeCompare(b.fechaEmision || '');
+  if (issueDiff !== 0) return issueDiff;
+  const createdDiff = (a.createdAt || '').localeCompare(b.createdAt || '');
+  if (createdDiff !== 0) return createdDiff;
+  return (a.id || '').localeCompare(b.id || '');
+};
+
+const compareLatestMaintenance = (a: VehicleMaintenance, b: VehicleMaintenance): number => {
+  const dateDiff = (a.fecha || '').localeCompare(b.fecha || '');
+  if (dateDiff !== 0) return dateDiff;
+  const kmDiff = (Number(a.kilometrajeActual) || 0) - (Number(b.kilometrajeActual) || 0);
+  if (kmDiff !== 0) return kmDiff;
+  const nextKmDiff = (Number(a.proximoKilometraje) || 0) - (Number(b.proximoKilometraje) || 0);
+  if (nextKmDiff !== 0) return nextKmDiff;
+  const createdDiff = (a.createdAt || '').localeCompare(b.createdAt || '');
+  if (createdDiff !== 0) return createdDiff;
+  return (a.id || '').localeCompare(b.id || '');
+};
+
+/**
+ * Devuelve los IDs del registro documental más reciente por unidad y tipo de documento.
+ */
+export function getLatestDocumentIds(
+  vehicles: Vehicle[],
+  documents: VehicleDocument[]
+): Set<string> {
+  const latestByKey = new Map<string, VehicleDocument>();
+  documents.forEach((d) => {
+    if (d.isDeleted || !d.id) return;
+    const key = `${normalizeControlUnitKey(vehicles, d)}::${(d.tipoDocumento || '').trim().toLowerCase()}`;
+    const existing = latestByKey.get(key);
+    if (!existing || compareLatestDocument(d, existing) > 0) {
+      latestByKey.set(key, d);
+    }
+  });
+  return new Set(Array.from(latestByKey.values()).map((d) => d.id));
+}
+
+/**
+ * Devuelve los IDs del registro de mantenimiento más reciente por unidad y tipo de mantenimiento.
+ */
+export function getLatestMaintenanceIds(
+  vehicles: Vehicle[],
+  maintenances: VehicleMaintenance[]
+): Set<string> {
+  const latestByKey = new Map<string, VehicleMaintenance>();
+  maintenances.forEach((m) => {
+    if (m.isDeleted || !m.id) return;
+    const key = `${normalizeControlUnitKey(vehicles, m)}::${(m.tipoMantenimiento || '').trim().toLowerCase()}`;
+    const existing = latestByKey.get(key);
+    if (!existing || compareLatestMaintenance(m, existing) > 0) {
+      latestByKey.set(key, m);
+    }
+  });
+  return new Set(Array.from(latestByKey.values()).map((m) => m.id));
+}
+
 /**
  * Calcula las alertas por fecha de vencimiento y por kilometraje
  */
@@ -571,9 +642,13 @@ export function calculateControlAlerts(
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
-  // 1. Alertas por Documentación (Fecha de Vencimiento)
+  const latestDocIds = getLatestDocumentIds(vehicles, documents);
+  const latestMaintIds = getLatestMaintenanceIds(vehicles, maintenances);
+
+  // 1. Alertas por Documentación (solo el registro más reciente por unidad y tipo)
   documents.forEach((d) => {
     if (d.isDeleted || !d.fechaVencimiento) return;
+    if (d.id && !latestDocIds.has(d.id)) return;
 
     // Normalizar unidad
     const matchedVeh = vehicles.find((v) => v.id === d.vehiculoId || v.alias === d.unidad || v.id === d.unidad);
@@ -623,9 +698,10 @@ export function calculateControlAlerts(
     }
   });
 
-  // 2. Alertas por Mantenimiento (Kilometraje)
+  // 2. Alertas por Mantenimiento (solo el registro más reciente por unidad y tipo)
   maintenances.forEach((m) => {
     if (m.isDeleted || !m.proximoKilometraje) return;
+    if (m.id && !latestMaintIds.has(m.id)) return;
 
     const matchedVeh = vehicles.find((v) => v.id === m.vehiculoId || v.alias === m.unidad || v.id === m.unidad);
     const unidadCode = matchedVeh?.alias || m.unidad || m.vehiculoId || 'Unidad';
@@ -649,6 +725,10 @@ export function calculateControlAlerts(
     const thresholdKm = m.kilometrajeAlerta ?? 1000;
 
     if (currentKm >= proximoKm) {
+      const excedidoKm = currentKm - proximoKm;
+      const detalle = excedidoKm > 0
+        ? `${m.tipoMantenimiento} sobrepasado por ${excedidoKm.toLocaleString()} km. Debía realizarse a los ${proximoKm.toLocaleString()} km (km actual: ${currentKm.toLocaleString()} km).`
+        : `${m.tipoMantenimiento} requerido. Debía realizarse a los ${proximoKm.toLocaleString()} km (km actual: ${currentKm.toLocaleString()} km).`;
       alerts.push({
         id: `alert_maint_${m.id}`,
         vehiculoId: m.vehiculoId || matchedVeh?.id || m.unidad,
@@ -658,7 +738,7 @@ export function calculateControlAlerts(
         titulo: 'MANTENIMIENTO REQUERIDO / SOBREPASADO',
         nivel: 'danger',
         targetNombre: m.tipoMantenimiento,
-        detalle: `${m.tipoMantenimiento} sobrepasado. Km actual: ${currentKm.toLocaleString()} km | Próximo: ${proximoKm.toLocaleString()} km.`,
+        detalle,
         kilometrajeActual: currentKm,
         proximoKilometraje: proximoKm,
         restanKm,
@@ -674,7 +754,7 @@ export function calculateControlAlerts(
         titulo: 'MANTENIMIENTO PRÓXIMO',
         nivel: 'warning',
         targetNombre: m.tipoMantenimiento,
-        detalle: `${m.tipoMantenimiento} próximo. Km actual: ${currentKm.toLocaleString()} km | Próximo: ${proximoKm.toLocaleString()} km | Restan: ${restanKm.toLocaleString()} km.`,
+        detalle: `${m.tipoMantenimiento} próximo: faltan ${restanKm.toLocaleString()} km. Programado a los ${proximoKm.toLocaleString()} km (km actual: ${currentKm.toLocaleString()} km).`,
         kilometrajeActual: currentKm,
         proximoKilometraje: proximoKm,
         restanKm,
